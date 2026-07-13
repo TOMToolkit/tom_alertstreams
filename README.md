@@ -9,22 +9,17 @@ to return, and is intended to run along side your TOM's server component. The `A
 configuration (see below) tells `readstreams` what streams to access, how to access them,
 what topics to listen to, and what to do with messages that arrive on a given topic.
 
+Example `AlertStream` subclasses for the LSST Community brokers (ALeRCE, AMPEL, ANTARES, Babamul,
+Fink, Lasair, Pitt-Google, plus GCN and SCiMMA Hopskotch) are available in the
+[tom-lsst-alertstreams](https://github.com/TOMToolkit/tom_lsst_alertstreams)
+package, which is also the reference implementation of the subclassing contract described below.
+
 ## Installation
 
-1. Install the package into your TOM environment, specifying which alert streams you want to use:
+1. Install the package into your TOM environment:
     ```bash
-    # Install support for specific streams (recommended)
-    pip install tom-alertstreams[gcn]           # For GCN Classic over Kafka
-    pip install tom-alertstreams[hopskotch]     # For SCiMMA Hopskotch
-    pip install tom-alertstreams[antares]       # For ANTARES
-    pip install tom-alertstreams[fink]          # For Fink
-    
-    # Install multiple streams
-    pip install tom-alertstreams[gcn,hopskotch,antares]
-    
-    # Or install all supported streams
-    pip install tom-alertstreams[all-streams]
-   ```
+    pip install tom-alertstreams
+    ```
 
 2. In your project `settings.py`, add `tom_alertstreams` to your `INSTALLED_APPS` setting:
 
@@ -48,133 +43,92 @@ in the output.
 
 Each Kafka stream that your TOM listens to (via `readstreams`) will have a configuration dictionary
 in your `settings.py` `ALERT_STREAMS`. `ALERT_STREAMS` is a list of configuration dictionaries, one
-dictionary for each Kafka stream. Here's an example `ALERT_STREAMS` configuration for three Kafka streams:
-[SCiMMA Hopskotch](https://scimma.org/hopskotch.html),
-[GCN Classic over Kafka](https://gcn.nasa.gov/quickstart), and
-[ANTARES](https://nsf-noirlab.gitlab.io/csdc/antares/client/).
+dictionary for each Kafka stream. Here's an example `ALERT_STREAMS` configuration for the
+[ANTARES](https://nsf-noirlab.gitlab.io/csdc/antares/client/) stream, using the `AlertStream`
+subclass provided by `tom-lsst-alertstreams`:
 
 ```python
 ALERT_STREAMS = [
     {
         'ACTIVE': True,
-        'NAME': 'tom_alertstreams.alertstreams.hopskotch.HopskotchAlertStream',
+        'NAME': 'tom_lsst_alertstreams.alertstreams.antares.AntaresAlertStream',
         'OPTIONS': {
-            'URL': 'kafka://kafka.scimma.org/',
-            # The hop-client requires that the GROUP_ID prefix match the SCIMMA_AUTH_USERNAME
-            'GROUP_ID': os.getenv('SCIMMA_AUTH_USERNAME', "") + '-' + 'uniqueidforyourapp12345',
-            'USERNAME': os.getenv('SCIMMA_AUTH_USERNAME', None),
-            'PASSWORD': os.getenv('SCIMMA_AUTH_PASSWORD', None),
-            'START_POSITION': 'LATEST',  # Optional: EARLIEST or LATEST (defaults to LATEST)
+            'API_KEY': os.getenv('ANTARES_API_KEY', ''),
+            'API_SECRET': os.getenv('ANTARES_API_SECRET', ''),
             'TOPIC_HANDLERS': {
-                'sys.heartbeat': 'tom_alertstreams.alertstreams.hopskotch.heartbeat_handler',
-                'tomtoolkit.test': 'tom_alertstreams.alertstreams.hopskotch.alert_logger',
-                'hermes.test': 'tom_alertstreams.alertstreams.hopskotch.alert_logger',
-                'hermes.*': 'regex match public topics here, requires * handler to be defined'
-                '*': 'default_handler_here'
+                'extragalactic_staging':
+                    'tom_lsst_alertstreams.alertstreams.alertstream.save_alert_to_database',
             },
         },
     },
-    {
-        'ACTIVE': True,
-        'NAME': 'tom_alertstreams.alertstreams.gcn.GCNClassicAlertStream',
-        # The keys of the OPTIONS dictionary become (lower-case) properties of the AlertStream instance.
-        'OPTIONS': {
-            # see https://github.com/nasa-gcn/gcn-kafka-python#to-use for configuration details.
-            'GCN_CLASSIC_CLIENT_ID': os.getenv('GCN_CLASSIC_CLIENT_ID', None),
-            'GCN_CLASSIC_CLIENT_SECRET': os.getenv('GCN_CLASSIC_CLIENT_SECRET', None),
-            'DOMAIN': 'gcn.nasa.gov',  # optional, defaults to 'gcn.nasa.gov'
-            'CONFIG': {  # optional
-                # 'group.id': 'tom_alertstreams-my-custom-group-id',
-                # 'auto.offset.reset': 'earliest',
-                # 'enable.auto.commit': False
-            },
-            'TOPIC_HANDLERS': {
-                'gcn.classic.text.LVC_INITIAL': 'tom_alertstreams.alertstreams.alertstream.alert_logger',
-                'gcn.classic.text.LVC_PRELIMINARY': 'tom_alertstreams.alertstreams.alertstream.alert_logger',
-                'gcn.classic.text.LVC_RETRACTION': 'tom_alertstreams.alertstreams.alertstream.alert_logger',
-            },
-        },
-    },
-    {
-        'ACTIVE': True,
-        'NAME': 'tom_alertstreams.alertstreams.antares.AntaresAlertStream',
-        'OPTIONS': {
-            'API_KEY': os.getenv('ANTARES_API_KEY'),
-            'API_SECRET': os.getenv('ANTARES_API_SECRET'),
-            'GROUP': os.getenv('ANTARES_GROUP_ID'),
-            'TOPIC_HANDLERS': {
-                'extragalactic_staging': 'tom_antares.alertstream_handlers.handle_alert',
-            }
-        },
-    }
 ]
 ```
 
 The configuration dictionary for each `AlertStream` subclass will contain these key-value pairs:
 * `ACTIVE`: Boolean which tells `readstreams` to access this stream. Should be `True`, unless you want to
 keep a configuration dictionary, but ignore the stream.
-* `NAME`: The name of the `AlertStream` subclass that implements the interface to this Kafka stream. `tom_alertstreams`
-will provide `AlertStream` subclasses for major astromical Kafka streams. See below for instructions on Subclassing
-the `AlertStream` base class.
-* `OPTIONS`: A dictionary of key-value pairs specific to the`AlertStream` subclass given by `NAME`. The doc string for
-the `AlertStream` subclass should document what is expected. Typically, a URL, authentication information, and a
-dictionary, `TOPIC_HANDLERS`, will be required. See "Subclassing `AlertStream`" below. The `AlertStream` subclass will
-convert the key-value pairs of the `OPTIONS` dictionary into properties (and values) of the `AlertStream` subclass
-instance.
-  * The hopskotch alert stream supports a wildcard of `*` for an alert handler topic name. If specified, ALL public topics will be subscribed and use that handler function. A directly specified topic handler will always be used before the `*` handler for any topic that is covered twice. 
-
-### Getting Kafka Stream Credentials
-As part of your `OPTIONS` for each Kafka stream, you need to configure access credentials. Visit these links
-to get credentials for [Hopskotch](https://hop.scimma.org/) and [GCN Classic over Kafka](https://gcn.nasa.gov/quickstart).
-Set the environment variables with the username and passwords obtained. Do not check them in to your code repository.
-
+* `NAME`: The name of the `AlertStream` subclass that implements the interface to this Kafka stream.
+See below for instructions on Subclassing the `AlertStream` base class.
+* `OPTIONS`: A dictionary of key-value pairs specific to the `AlertStream` subclass given by `NAME`.
+The `OPTIONS` dictionary is validated by the subclass's Pydantic configuration model
+(its `configuration_class`), which documents and enforces the required and optional keys. Missing or
+mistyped keys fail at startup with a field-level error message. Typically, authentication information
+and a `TOPIC_HANDLERS` dictionary will be required.
 
 ## Alert Handling
 
-Assuming that an `AlertStream` subclass exists for the Kafka stream of interest,
-the keys of the `TOPIC_HANDLERS` dictionary are the topics that will be subscribed to. The values
-of the `TOPIC_HANDLERS` dictionary specify alert handling methods that will be imported and called
-for each alert recieved on that topic. An example is provided,
-`tom_alerts.alertstreams.alertstream.alert_logger`, which simply logs the alert.
+The keys of the `TOPIC_HANDLERS` dictionary are the topics that will be subscribed to. The values
+of the `TOPIC_HANDLERS` dictionary specify alert handling functions that will be imported and called
+for each alert received on that topic.
 
-To customize this behaviour according to the needs of your TOM, define an alert handling function for each
-topic that you wish to subscribe to. Your `TOPIC_HANDLERS` dictionary will have a an entry for each topic
-whose key is the topic name and whose value is a string indicating the dot-path to the alert handling function.
-When the `AlertStream` subclass is instanciated, the `OPTIONS` dictionary is read and an `alert_handler`
-dictionary is created. It is keyed by topic name and it's values are the imported callable functions specified by the
-dot-path strings. `readstreams` will call the alert handler for each alert that comes in on the topic. The signiture
-of the alert handling function is specific to the `AlertStream` subclasss.
+Alert handling functions use a unified signature:
+
+```python
+def my_handler(raw_alert, alert_stream=None, **kwargs):
+    ...
+```
+
+When the `AlertStream` subclass is instantiated, the `OPTIONS` dictionary is read and an `alert_handler`
+dictionary is created. It is keyed by topic name and its values are the imported callable functions
+specified by the dot-path strings. The stream's `listen()` method calls the alert handler for each alert
+that comes in on the topic, injecting itself as `alert_stream` (so one generic handler can serve every
+stream) and passing stream-specific extras (e.g. `topic`, `metadata`) as keyword arguments, which
+handlers absorb via `**kwargs` if unneeded.
 
 ## Subclassing `AlertStream`
 
-Ideally, As a TOM developer, there is already an `AlertStream`-subclass for the alert stream that you
-want your TOM to listen to. If so, you need only to configure your TOM to use it in  `settings.py`
-`ALERT_STREAMS`. If you must implement your own `AlertStream` subclass, please get in touch. In the meantime, here's a brief outline:
+Ideally, as a TOM developer, there is already an `AlertStream`-subclass for the alert stream that you
+want your TOM to listen to (check `tom-lsst-alertstreams` first). If so, you need only to configure
+your TOM to use it in `settings.py` `ALERT_STREAMS`. If you must implement your own `AlertStream`
+subclass, please get in touch. In the meantime, here's a brief outline:
 
-1. Create subclass of `AlertStream`.
+1. Create a subclass of `AlertStream`.
 
-2. Create `required_keys` and `allowed_keys` class variables in your `AlertStream`-subclass.
+2. Define a Pydantic configuration model — a subclass of `AlertStreamConfig` — declaring the
+   required and optional keys of your `OPTIONS` dictionary, and point your class's
+   `configuration_class` at it. (This replaces the `required_keys`/`allowed_keys` class
+   variables of tom-alertstreams 1.x.) Pydantic validates your users' `ALERT_STREAMS`
+   configuration at startup and produces field-level error messages.
 
-   These are lists of strings refering to the keys of the `OPTIONS` dictionary. The purpose of these is to
-   help TOM developers using your `AlertStream`-subclass with the key-value pairs in their `ALERT_STREAMS`
-  `OPTIONS` configuration dictionary.
+3. Set the `STREAM_NAME` class variable — a short canonical name, unique per stream. Set
+   `IS_MOCK = True` if your stream generates simulated alerts rather than connecting to a broker.
 
-3. Implement the `listen()` method.
+4. Implement the `listen()` method.
 
-   This method will be called by the `readstreams` management command and is not expected to return. It
-   should instanciate your consumer, subscribe to the topics configured in `ALERT_STREAMS`, and start
-   consuming. The detail of this will depend on the kafka-client used. See `alertstreams.gcn.listen()`
-   and `alertstreams.hopskotch.listen()` for examples to follow.
-   
-   The loop which consumes messages in your `listen()` method should extract the topic from each message
-   and call `self.alert_handler[topic]()` with the message or message-derived arguments specific to your
-   kafka client. Users of your `AlertStream`-subclass will write these topic-specific alert handling methods
-   and configure them in the `TOPIC_HANLDERS` dictionary of their `ALERT_STREAMS` configuration.
-   The `AlertStream` base class will set up the `alert_handler` dictionary according to your users'
-   configuration. It helps your users to provide an example `alert_hander()` function in your module as
-   an example. (Again, see `alertstreams.gcn.listen()` and `alertstreams.hopskotch.listen()`, their
-   configurations in `settings.py`, and the `alertstreams.gcn.alert_logger()` and
-   `alertstreams.hopskotch.alert_logger() methods, for example).
+   This method is called (via the `run()` supervisor) by the `readstreams` management command and
+   is not expected to return. It should instantiate your consumer, subscribe to the topics
+   configured in `TOPIC_HANDLERS`, and start consuming. Do not add your own reconnect/restart
+   loop: `run()` supervises `listen()` and restarts it after a backoff whenever it raises or
+   returns, so connection resilience lives once, in the base class.
+
+   The loop which consumes messages in your `listen()` method should extract the topic from each
+   message and dispatch with the unified calling convention:
+
+   ```python
+   self.alert_handler[topic](raw_alert, alert_stream=self, topic=topic)
+   ```
+
+   See the stream modules in `tom-lsst-alertstreams` for examples to follow.
 
 
 ## Local Development
@@ -193,26 +147,12 @@ want your TOM to listen to. If so, you need only to configure your TOM to use it
    source .venv/bin/activate
    ```
 
-3. Install dependencies (choose one):
+3. Install dependencies:
    ```bash
-   # Using pip - install all streams for development
-   pip install -e .[all-streams]
-   # Or install specific streams only
-   pip install -e .[gcn,hopskotch]
-   
-   # Using poetry - install all streams
-   poetry install --all-extras
-   # Or install specific streams only
-   poetry install --extras gcn --extras hopskotch
-   
-   # Using uv - install all streams
-   uv pip install -e .[all-streams]
-   # Or install specific streams only
-   uv pip install -e .[gcn,hopskotch]
+   pip install -e .[test]
    ```
 
 4. Run the tests:
    ```bash
    python tom_alertstreams/tests/run_tests.py
    ```
-
