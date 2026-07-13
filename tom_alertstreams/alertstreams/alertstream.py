@@ -1,108 +1,310 @@
+"""The tom_alertstreams framework core.
+
+This module defines the complete extension contract of tom_alertstreams:
+
+* ``AlertStreamConfig`` — the Pydantic base model each stream subclasses to declare
+  and validate its ``OPTIONS`` from the ``ALERT_STREAMS`` setting.
+* ``AlertStream`` — the abstract base class each stream implements (``listen()``),
+  plus the ``run()`` supervisor that keeps every stream alive.
+* ``get_alert_streams()`` / ``get_default_alert_streams()`` / ``get_alert_stream_classes()``
+  — helpers that turn the ``ALERT_STREAMS`` setting into stream instances (or classes)
+  for the ``readstreams`` management command and any other consumer.
+
+tom_alertstreams deliberately contains no broker client code, no Django models, and
+no UI: it listens and dispatches. Alert normalization, persistence, and display belong
+in downstream apps such as tom-lsst-alertstreams — which is also the reference
+implementation of this contract.
+"""
+from __future__ import annotations
+
 import abc
 import logging
+import time
+from typing import Any, Callable, ClassVar
 
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 from django.utils.module_loading import import_string
 
+from pydantic import BaseModel, ValidationError
+
 logger = logging.getLogger(__name__)
-logger.setLevel(logging.DEBUG)
 
 
-def get_default_alert_streams():
-    """Return the AlertStreams configured in settings.py
+# ---------------------------------------------------------------------------
+# Pydantic configuration models
+# ---------------------------------------------------------------------------
+
+class AlertStreamConfig(BaseModel):
+    """Pydantic base configuration for all AlertStream subclasses.
+
+    Inheriting from pydantic's BaseModel means that Pydantic validates required
+    fields, coerces types, and raises descriptive field-level ValidationError
+    messages when configuration is missing or incorrect — replacing the previous
+    manual required_keys / allowed_keys validation approach.
+
+    Every stream must declare its topic-to-handler mapping. Subclass configs
+    inherit this and add stream-specific authentication and connection fields.
+    Handler values are dotted-path strings; they are imported at AlertStream
+    instantiation time by _process_topic_handlers().
+
+    Example subclass:
+        class MyStreamConfig(AlertStreamConfig):
+            USERNAME: str
+            PASSWORD: str
+            START_POSITION: str = 'LATEST'
     """
-    try:
-        alert_streams = get_alert_streams(settings.ALERT_STREAMS)
-    except AttributeError as err:
-        raise ImproperlyConfigured(err)
-
-    return alert_streams
+    # Maps topic names to dotted-path strings of callable alert handler functions.
+    # Example: {'my.topic': 'myapp.handlers.save_alert_to_database'}
+    TOPIC_HANDLERS: dict[str, str]
 
 
-def get_alert_streams(alert_stream_configs: list):
-    """Return the AlertStreams configured in the given alert_stream_configs
-    (a list of configuration dictionaries )
-
-    Use get_default_alert_streams() if you want the AlertStreams configured in settings.py.
-    """
-    alert_streams = []  # build and return this list of AlertStream subclass instances
-    for alert_stream_config in alert_stream_configs:
-        if not alert_stream_config.get('ACTIVE', True):
-            logger.debug(f'get_alert_streams - ignoring inactive stream: {alert_stream_config["NAME"]}')
-            continue  # skip configs that are not active; default to ACTIVE
-        try:
-            klass = import_string(alert_stream_config['NAME'])
-        except ImportError:
-            msg = (
-                f'The module (the value of the NAME key): {alert_stream_config["NAME"]} could not be imported. '
-                f'Check your ALERT_STREAMS setting.'
-            )
-            raise ImproperlyConfigured(msg)
-
-        alert_stream: AlertStream = klass(**alert_stream_config.get("OPTIONS", {}))
-        alert_streams.append(alert_stream)
-
-    return alert_streams
-
+# ---------------------------------------------------------------------------
+# AlertStream abstract base class
+# ---------------------------------------------------------------------------
 
 class AlertStream(abc.ABC):
-    """Base class for specific alert streams like Hopskotch, GCNClassic, etc.
+    """Abstract base class for alert stream implementations.
 
-    * kwargs to __init__ is the OPTIONS dictionary defined in ALERT_STREAMS configuration
-    dictionary (for example, see settings.py).
-    * allowed_keys and required_keys should be defined as class properties in subclasses.
-    * The allowed_keys are turned into instance properties in __init__.
-    * Missing required_keys result in an ImproperlyConfigured Django exception.
+    To implement a new AlertStream subclass:
 
+    1. Define a Pydantic config model (subclass of AlertStreamConfig) that declares
+       all required and optional configuration fields. Pydantic handles validation
+       and produces error messages for misconfigured streams.
 
-    To implmement subclass:
-    1. define allowed_key, required_keys as class variables
-       <say what these do: used with OPTIONS dict in ALERT_STREAMS config dict>
-    2. implement listen()
-       this method probably doesn't return
-    3. write your alert_handlers. which proably take and alert do something.
-       The HopskotchAlertStream.listen() method defines an 'alert_handlers' dictionary keyed by
-       alert topic with callable values (i.e call this method with alerts from this topic).
-       The GCNClassicAlertStream.listen() is another example.
+    2. Set class variables:
+         configuration_class = MyStreamConfig
+         STREAM_NAME = 'mystream'           # short canonical name, unique per stream
+
+    3. Implement listen() -> None. This method is not expected to return. It should:
+         a. Connect to the stream using credentials from self.config
+         b. Subscribe to the topics in self.config.TOPIC_HANDLERS
+         c. Dispatch each incoming alert to its handler. Alert handlers should
+            use the following function signature:
+              self.alert_handler[topic](raw_alert, alert_stream=self, topic=topic)
+            Include any stream-specific extras as named keyword args (e.g. metadata=metadata).
+            Handlers use **kwargs to absorb extras they do not need.
+
+    The alert_stream=self argument provides dependency injection: one generic handler
+    function can serve every stream, because it receives the stream instance and can
+    use its configuration or stream-specific helpers without knowing which stream it
+    is working with.
     """
+    # The settings.ALERT_STREAMS OPTIONS dictionary for this stream will be validated
+    # according to the AlertStreamConfig subclass specified here.
+    configuration_class: ClassVar[type[AlertStreamConfig]]
 
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__()
+    # Short canonical name for this stream. Must be unique across all configured
+    # streams; downstream consumers (dashboards, persistence layers) key
+    # per-stream behavior on it.
+    STREAM_NAME: ClassVar[str]
 
-        # filter the kwargs by allowed keys and add them as properties to AlertStream instance
-        self.__dict__.update((k.lower(), v) for k, v in kwargs.items() if k in self.allowed_keys)
+    # True on mock/stub streams that generate simulated demo alerts (rather than
+    # connecting to the real broker). Lets consumers (e.g. a status dashboard)
+    # visually flag streams that aren't showing real data.
+    IS_MOCK: ClassVar[bool] = False
 
-        missing_keys = set(self.required_keys) - set(kwargs.keys())
-        if missing_keys:
-            msg = (
-                f'The following required keys are missing from the configuration OPTIONS of '
-                f'{self._get_stream_classname()}: {list(missing_keys)} ; '
-                f'These keys were found: {list(kwargs.keys())} ; '
-                f'Check your ALERT_STREAMS setting.'
-            )
-            raise ImproperlyConfigured(msg)
+    # Seconds run() waits before restarting listen() after it returns or raises.
+    # This is the reconnect backoff shared by every stream; a subclass may override
+    # it for a broker that needs a longer delay between connection attempts.
+    RESTART_DELAY_SECONDS: ClassVar[float] = 30.0
 
-        self.alert_handler = self._process_topic_handlers()
+    def __init__(self, **kwargs: Any) -> None:
+        # read and validate the alertstream configuration
+        self.config: AlertStreamConfig = self.configuration_class(**kwargs)
+
+        # Convert TOPIC_HANDLERS dotted-path strings to callable functions.
+        self.alert_handler: dict[str, Callable] = self._process_topic_handlers()
 
     def _get_stream_classname(self) -> str:
+        """Return the qualified class name of this AlertStream subclass.
+
+        This is just a way to get the name of the subclass.
+        """
         return type(self).__qualname__
 
-    def _process_topic_handlers(self):
-        """ convert the TOPIC_HANDLERS values in to callable functions in
-        the returned message_handler dictionary. (keyed by topic, value is callable)
+    def _process_topic_handlers(self) -> dict[str, Callable]:
+        """Import and return handler callables from the TOPIC_HANDLERS configuration.
+
+        This is a step in the AlertStream instantiation:
+
+        In settings.py, the TOPIC_HANDLERS dictionary of each stream's OPTIONS maps
+        a topic to a dotted-path string specifying the alert handler for that topic's
+        alerts. This method converts the dotted-path string to a Callable.
+
+        Returns:
+            A dict mapping topic name strings to callable handler functions.
+
+        Raises:
+            ImproperlyConfigured: if any handler dotted-path cannot be imported.
         """
         alert_handler = {}
-        for topic, callable_string in self.topic_handlers.items():
-            # convert string from TOPIC_HANDLERS in to a callable function in
-            # the message_handler dictionary (both keyed by topic string)
-            alert_handler[topic] = import_string(callable_string)
+        for topic, callable_string in self.config.TOPIC_HANDLERS.items():
+            try:
+                alert_handler[topic] = import_string(callable_string)
+            except ImportError as err:
+                msg = (
+                    f'Could not import handler "{callable_string}" for topic "{topic}" '
+                    f'in {self._get_stream_classname()}. Check your TOPIC_HANDLERS setting. '
+                    f'Error: {err}'
+                )
+                raise ImproperlyConfigured(msg) from err
         return alert_handler
 
     @abc.abstractmethod
-    def listen(self):
-        """Listen at the steam and dispatch alerts to handlers. Subclass extentions of
-        this method are not expected to return. See hopskotch.py and gcn.py for example
-        implementations.
+    def listen(self) -> None:
+        """Consume alerts for a single connect-and-consume session.
+
+        In normal operation this method does not return — it connects once and
+        consumes indefinitely. It IS, however, allowed to raise on a broker drop,
+        auth failure, deserialization error, etc.: run() supervises listen() and
+        restarts it after a backoff, so implementations should NOT add their own
+        reconnect/restart loops. Connection resilience lives once, in run().
+
+        Implementations should:
+          1. Connect to the stream using credentials from self.config
+          2. Subscribe to the topics in self.config.TOPIC_HANDLERS (the topic
+             keys are also available via self.alert_handler.keys())
+          3. For each incoming alert, dispatch to the handler using the unified
+             calling convention:
+
+               self.alert_handler[topic](raw_alert, alert_stream=self, topic=topic)
+
+          The alert_stream=self argument injects this AlertStream instance so that
+          handlers can use its configuration or stream-specific helpers without
+          knowing the specific stream type (dependency injection via keyword argument).
+
+          Pass any additional stream-specific context as named keyword arguments:
+
+               self.alert_handler[topic](raw_alert, alert_stream=self, topic=topic,
+                                         metadata=metadata)  # Hopskotch example
+
+          Handlers absorb extras they do not need via **kwargs.
         """
-        pass
+        pass  # implement me in your subclass
+
+    def run(self) -> None:
+        """Supervise listen(), restarting it forever so a stream can't die silently.
+
+        readstreams launches this (not listen() directly) in one thread per stream.
+        Because each listen() runs in a bare Thread with no restart, an exception that
+        escapes listen() would otherwise kill that one stream permanently — and
+        silently — while the other streams keep running.
+
+        This wrapper logs any failure and restarts listen() after RESTART_DELAY_SECONDS,
+        giving every stream automatic reconnect-on-error for free. Only Exception is
+        caught, so KeyboardInterrupt / SystemExit still propagate for a clean shutdown.
+        """
+        while True:
+            try:
+                self.listen()
+                # listen() is documented as not returning in normal operation; if it
+                # does, the session ended (e.g. the consumer was closed) — restart it.
+                logger.warning(
+                    f'{self.STREAM_NAME}: listen() returned; restarting in {self.RESTART_DELAY_SECONDS}s.'
+                )
+            except Exception as exc:
+                logger.exception(
+                    f'{self.STREAM_NAME}: listen() failed ({exc.__class__.__name__}: {exc}); '
+                    f'restarting in {self.RESTART_DELAY_SECONDS}s.'
+                )
+            time.sleep(self.RESTART_DELAY_SECONDS)
+
+
+# ---------------------------------------------------------------------------
+# Module-level helper functions
+# ---------------------------------------------------------------------------
+
+def get_alert_stream_classes() -> list[type[AlertStream]]:
+    """Return the imported class for each configured alert stream.
+
+    Imports each active stream class from settings.ALERT_STREAMS by its dotted
+    NAME path. Does NOT instantiate the classes — this is the lightweight
+    alternative to get_alert_streams() for when you only need access to class
+    attributes (e.g. STREAM_NAME).
+
+    Streams that are inactive (ACTIVE=False) are skipped. Streams that fail to
+    import are logged and skipped so a single misconfigured entry doesn't break
+    the caller.
+    """
+    classes: list[type[AlertStream]] = []
+    for stream_config in getattr(settings, 'ALERT_STREAMS', []):
+        if not stream_config.get('ACTIVE', True):
+            continue
+        try:
+            classes.append(import_string(stream_config['NAME']))
+        except (ImportError, AttributeError, KeyError) as exc:
+            logger.warning(
+                f'get_alert_stream_classes: could not import {stream_config.get("NAME")}: {exc}'
+            )
+    return classes
+
+
+def get_default_alert_streams() -> list[AlertStream]:
+    """Return the AlertStream instances configured in settings.ALERT_STREAMS.
+
+    `get_alert_streams()` is the general function. Here, we call that function
+    and pass in the configuration dictionary from settings.ALERT_STREAMS.
+
+    Raises:
+        ImproperlyConfigured: if ALERT_STREAMS is not defined in settings, or if
+            any stream's configuration is invalid.
+    """
+    try:
+        return get_alert_streams(settings.ALERT_STREAMS)
+    except AttributeError as err:
+        raise ImproperlyConfigured(
+            f'ALERT_STREAMS is not configured in settings.py: {err}'
+        ) from err
+
+
+def get_alert_streams(alert_stream_configs: list) -> list[AlertStream]:
+    """Instantiate and return AlertStream objects from a list of config dicts.
+
+    Use this function if your alert streams are configured somewhere other
+    than settings.ALERT_STREAMS.
+
+    Each config dict must have:
+        NAME (str): dotted-path to an AlertStream subclass
+        OPTIONS (dict): keyword arguments passed to the subclass constructor
+        ACTIVE (bool, optional): if False, skip this stream (defaults to True)
+
+    Args:
+        alert_stream_configs: List of configuration dictionaries from ALERT_STREAMS.
+
+    Returns:
+        A list of instantiated AlertStream subclass objects for active streams.
+
+    Raises:
+        ImproperlyConfigured: if a NAME cannot be imported, or if Pydantic
+            validation of OPTIONS fails for any stream.
+    """
+    alert_streams = []
+    for alert_stream_config in alert_stream_configs:
+        if not alert_stream_config.get('ACTIVE', True):
+            logger.debug(
+                f'get_alert_streams: skipping inactive stream: {alert_stream_config["NAME"]}'
+            )
+            continue
+
+        # Dynamically import the AlertStream subclass by dotted-path name.
+        try:
+            klass = import_string(alert_stream_config['NAME'])
+        except ImportError as err:
+            raise ImproperlyConfigured(
+                f'Could not import AlertStream class "{alert_stream_config["NAME"]}". '
+                f'Check the NAME key in your ALERT_STREAMS setting. Error: {err}'
+            ) from err
+
+        # Pydantic validates required fields in OPTIONS and raises ValidationError
+        # with field-level detail if anything is missing or mistyped.
+        try:
+            alert_stream: AlertStream = klass(**alert_stream_config.get('OPTIONS', {}))
+        except ValidationError as err:
+            raise ImproperlyConfigured(
+                f'Configuration for {alert_stream_config["NAME"]} is invalid:\n{err}'
+            ) from err
+
+        alert_streams.append(alert_stream)
+
+    return alert_streams
