@@ -32,7 +32,6 @@ def boot_django():
             'django.contrib.messages',
             'django.contrib.staticfiles',
             'django.contrib.sites',
-            'django_extensions',
             APP_NAME,  # defined above
         ),
         EXTRA_FIELDS={},
