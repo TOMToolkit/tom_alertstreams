@@ -1,6 +1,6 @@
 [project]
 name = "tom-alertstreams"
-description = "Reusable TOMToolkit app for listening to kafka streams."
+description = "TOM Toolkit framework for consuming astronomical alert streams: Pydantic-validated stream configuration, a supervised readstreams management command, and the AlertStream extension contract."
 authors = [
     {name = "TOM Toolkit Project", email = "tomtoolkit-maintainers@lco.global"},
     {name = "Lindy Lindstrom", email = "llindstrom@lco.global"}
@@ -11,12 +11,13 @@ maintainers = [
 ]
 license = "GPL-3.0-only"
 readme = "README.md"
-repository = "https://github.com/TOMToolkit/tom-alertstreams"
+repository = "https://github.com/TOMToolkit/tom_alertstreams"
 keywords = ["tomtoolkit", "astronomy", "astrophysics", "cosmology", "science"]
 classifiers = [
     "Environment :: Web Environment",
     "Framework :: Django",
-    "Framework :: Django :: 4.1",
+    "Framework :: Django :: 4.2",
+    "Framework :: Django :: 5.2",
     "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
     "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
@@ -24,7 +25,6 @@ classifiers = [
     "Programming Language :: Python",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -33,35 +33,23 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Physics"
 ]
 dynamic = ["version"]
-requires-python = ">=3.9.0,<=3.13"
+requires-python = ">=3.10"
 dependencies = [
-    "django <6",
-    "django-extensions >=3.2.3,<4"
+    "django >=4.2,<6",
+    "pydantic >=2.0,<3",
 ]
 
+# tom-alertstreams 2.0 is a pure framework: it has no broker client dependencies and
+# therefore no per-broker extras. Ready-made stream implementations (and their broker
+# client extras) live in the tom-lsst-alertstreams package.
 [project.optional-dependencies]
-gcn = ["gcn-kafka >=0.3,<1.0"]
-hopskotch = ["hop-client >=0.10,<1.0"]
-antares = ["antares-client"]
-fink = ["fink-client >=8.8,<9"]
-
-all-streams = [
-    "gcn-kafka >=0.3,<1.0",
-    "hop-client >=0.10,<1.0",
-    "antares-client",
-    "fink-client >=8.8,<9",
-]
-
 test = [
     "coverage >=7.6.1,<8",
-    "factory_boy >=3.1.0,<4",
-    "pytest >=8.3.2,<9",
 ]
-
-[tool.setuptools_scm]
 
 [tool.poetry]
 version = "0.0.0" # version supplied by poetry-dynamic-versioning
+packages = [{include = "tom_alertstreams"}]
 
 [tool.poetry.requires-plugins]
 poetry-dynamic-versioning = { version = ">=1.0.0,<2.0.0", extras = ["plugin"] }
@@ -70,7 +58,7 @@ poetry-dynamic-versioning = { version = ">=1.0.0,<2.0.0", extras = ["plugin"] }
 enable = true
 vcs = "git"
 style = "pep440"
-# the default pattern regex makes the 'v' manditory
+# the default pattern regex makes the 'v' mandatory;
 # this pattern modifies the default regex in order to make the 'v' optional
 # ('v' becomes '[v]?' meaning a single v, [v], and ? means optional)
 pattern = "(?x)^[v]?((?P<epoch>\\d+)!)?(?P<base>\\d+(\\.\\d+)*)([-._]?((?P<stage>[a-zA-Z]+)[-._]?(?P<revision>\\d+)?))?(\\+(?P<tagged_metadata>.+))?$"
