@@ -11,7 +11,7 @@ what topics to listen to, and what to do with messages that arrive on a given to
 
 Example `AlertStream` subclasses for the LSST Community brokers (ALeRCE, AMPEL, ANTARES, Babamul,
 Fink, Lasair, Pitt-Google, plus GCN and SCiMMA Hopskotch) are available in the
-[tom-lsst-alertstreams](https://github.com/TOMToolkit/tom_lsst_alertstreams)
+[tom-alertdashboard](https://github.com/TOMToolkit/tom_alertdashboard)
 package, which is also the reference implementation of the subclassing contract described below.
 
 ## Installation
@@ -45,19 +45,19 @@ Each Kafka stream that your TOM listens to (via `readstreams`) will have a confi
 in your `settings.py` `ALERT_STREAMS`. `ALERT_STREAMS` is a list of configuration dictionaries, one
 dictionary for each Kafka stream. Here's an example `ALERT_STREAMS` configuration for the
 [ANTARES](https://nsf-noirlab.gitlab.io/csdc/antares/client/) stream, using the `AlertStream`
-subclass provided by `tom-lsst-alertstreams`:
+subclass provided by `tom-alertdashboard`:
 
 ```python
 ALERT_STREAMS = [
     {
         'ACTIVE': True,
-        'NAME': 'tom_lsst_alertstreams.alertstreams.antares.AntaresAlertStream',
+        'NAME': 'tom_alertdashboard.alertstreams.antares.AntaresAlertStream',
         'OPTIONS': {
             'API_KEY': os.getenv('ANTARES_API_KEY', ''),
             'API_SECRET': os.getenv('ANTARES_API_SECRET', ''),
             'TOPIC_HANDLERS': {
                 'extragalactic_staging':
-                    'tom_lsst_alertstreams.alertstreams.alertstream.save_alert_to_database',
+                    'tom_alertdashboard.alertstreams.alertstream.save_alert_to_database',
             },
         },
     },
@@ -98,7 +98,7 @@ handlers absorb via `**kwargs` if unneeded.
 ## Subclassing `AlertStream`
 
 Ideally, as a TOM developer, there is already an `AlertStream`-subclass for the alert stream that you
-want your TOM to listen to (check `tom-lsst-alertstreams` first). If so, you need only to configure
+want your TOM to listen to (check `tom-alertdashboard` first). If so, you need only to configure
 your TOM to use it in `settings.py` `ALERT_STREAMS`. If you must implement your own `AlertStream`
 subclass, please get in touch. In the meantime, here's a brief outline:
 
@@ -128,7 +128,7 @@ subclass, please get in touch. In the meantime, here's a brief outline:
    self.alert_handler[topic](raw_alert, alert_stream=self, topic=topic)
    ```
 
-   See the stream modules in `tom-lsst-alertstreams` for examples to follow.
+   See the stream modules in `tom-alertdashboard` for examples to follow.
 
 
 ## Local Development

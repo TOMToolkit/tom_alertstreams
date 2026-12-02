@@ -3,7 +3,7 @@
 # Framework tests for tom_alertstreams 2.0. The package's entire public surface is
 # exercised here: Pydantic OPTIONS validation (AlertStreamConfig), TOPIC_HANDLERS
 # dotted-path resolution, the ALERT_STREAMS getter helpers, and the run() supervisor.
-# Broker-specific streams (and their tests) live downstream in tom-lsst-alertstreams.
+# Broker-specific streams (and their tests) live downstream in tom-alertdashboard.
 from __future__ import annotations
 
 import logging

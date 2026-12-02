@@ -41,15 +41,15 @@ dependencies = [
 
 # tom-alertstreams 2.0 is a pure framework: it has no broker client dependencies and
 # therefore no per-broker extras. Ready-made stream implementations (and their broker
-# client extras) live in the tom-lsst-alertstreams package.
+# client extras) live in the tom-alertdashboard package.
 [project.optional-dependencies]
 test = [
     "coverage >=7.6.1,<8",
 ]
 
 [tool.poetry]
-version = "0.0.0" # version supplied by poetry-dynamic-versioning
 packages = [{include = "tom_alertstreams"}]
+version = "0.0.0" # version supplied by poetry-dynamic-versioning
 
 [tool.poetry.requires-plugins]
 poetry-dynamic-versioning = { version = ">=1.0.0,<2.0.0", extras = ["plugin"] }

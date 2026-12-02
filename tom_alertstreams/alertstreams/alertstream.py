@@ -12,7 +12,7 @@ This module defines the complete extension contract of tom_alertstreams:
 
 tom_alertstreams deliberately contains no broker client code, no Django models, and
 no UI: it listens and dispatches. Alert normalization, persistence, and display belong
-in downstream apps such as tom-lsst-alertstreams — which is also the reference
+in downstream apps such as tom-alertdashboard — which is also the reference
 implementation of this contract.
 """
 from __future__ import annotations
