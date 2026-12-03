@@ -6,15 +6,25 @@ from __future__ import annotations
 
 import logging
 
+from pydantic import BaseModel
+
 from django.test import SimpleTestCase
 
 from tom_alertstreams.alert_handlers import MAXIMUM_LOGGED_ALERT_CHARACTERS, log_alert
-from tom_alertstreams.alertstreams.alertstream import AlertStream, AlertStreamConfig
+from tom_alertstreams.alertstreams.alertstream import AlertStream
 
 logger = logging.getLogger(__name__)
 
 # The name of the logger that log_alert() writes to.
 ALERT_HANDLERS_LOGGER_NAME = 'tom_alertstreams.alert_handlers'
+
+
+class ConfigWithNoOptions(BaseModel):
+    """The configuration class of a stream that has no options.
+
+    Pydantic does not allow BaseModel itself to be instantiated, so a stream with no options
+    still needs a subclass of it.
+    """
 
 
 class AlertStreamForLogAlertTests(AlertStream):
@@ -23,7 +33,7 @@ class AlertStreamForLogAlertTests(AlertStream):
     log_alert() names the class of the stream that received the alert, so its tests need an
     AlertStream instance to pass to it.
     """
-    configuration_class = AlertStreamConfig
+    configuration_class = ConfigWithNoOptions
     STREAM_NAME = 'stream-for-log-alert-tests'
 
     def listen(self) -> None:
@@ -35,7 +45,7 @@ class LogAlertTest(SimpleTestCase):
 
     def setUp(self) -> None:
         super().setUp()
-        self.alert_stream = AlertStreamForLogAlertTests(TOPIC_HANDLERS={})
+        self.alert_stream = AlertStreamForLogAlertTests(topic_handlers={})
 
     def test_logs_stream_class_topic_alert_type_and_alert_text(self) -> None:
         with self.assertLogs(ALERT_HANDLERS_LOGGER_NAME, level='INFO') as captured_logs:

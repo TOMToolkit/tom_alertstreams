@@ -1,62 +1,33 @@
-"""The tom_alertstreams framework core.
+"""The AlertStream base class and the functions that read ALERT_STREAMS.
 
-This module defines the complete extension contract of tom_alertstreams:
+tom_alertstreams listens to streams and dispatches alerts to handlers.
+It has no broker client code, Django models, or UI.
 
-* ``AlertStreamConfig`` — the Pydantic base model each stream subclasses to declare
-  and validate its ``OPTIONS`` from the ``ALERT_STREAMS`` setting.
-* ``AlertStream`` — the abstract base class each stream implements (``listen()``),
-  plus the ``run()`` supervisor that keeps every stream alive.
+* ``AlertStream`` — the abstract base class each stream implements (``listen()``).
+  The base class supplies ``dispatch_alert()``, which passes one alert to the handlers of
+  its topic.
 * ``get_alert_streams()`` / ``get_default_alert_streams()`` / ``get_alert_stream_classes()``
-  — helpers that turn the ``ALERT_STREAMS`` setting into stream instances (or classes)
+  — functions that turn the ``ALERT_STREAMS`` setting into stream instances (or classes)
   for the ``readstreams`` management command and any other consumer.
-
-tom_alertstreams deliberately contains no broker client code, no Django models, and
-no UI: it listens and dispatches. Alert normalization, persistence, and display belong
-in downstream apps such as tom-alertdashboard — which is also the reference
-implementation of this contract.
 """
 from __future__ import annotations
 
 import abc
 import logging
+import threading
 import time
-from typing import Any, Callable, ClassVar
-
-from django.conf import settings
-from django.core.exceptions import ImproperlyConfigured
-from django.utils.module_loading import import_string
+from typing import Any, ClassVar
 
 from pydantic import BaseModel, ValidationError
 
+from django.conf import settings
+from django.core.exceptions import ImproperlyConfigured
+from django.db import close_old_connections
+from django.utils.module_loading import import_string
+
+from tom_alertstreams.alert_handler_registry import AlertHandler, get_alert_handler_path
+
 logger = logging.getLogger(__name__)
-
-
-# ---------------------------------------------------------------------------
-# Pydantic configuration models
-# ---------------------------------------------------------------------------
-
-class AlertStreamConfig(BaseModel):
-    """Pydantic base configuration for all AlertStream subclasses.
-
-    Inheriting from pydantic's BaseModel means that Pydantic validates required
-    fields, coerces types, and raises descriptive field-level ValidationError
-    messages when configuration is missing or incorrect — replacing the previous
-    manual required_keys / allowed_keys validation approach.
-
-    Every stream must declare its topic-to-handler mapping. Subclass configs
-    inherit this and add stream-specific authentication and connection fields.
-    Handler values are dotted-path strings; they are imported at AlertStream
-    instantiation time by _process_topic_handlers().
-
-    Example subclass:
-        class MyStreamConfig(AlertStreamConfig):
-            USERNAME: str
-            PASSWORD: str
-            START_POSITION: str = 'LATEST'
-    """
-    # Maps topic names to dotted-path strings of callable alert handler functions.
-    # Example: {'my.topic': 'myapp.handlers.save_alert_to_database'}
-    TOPIC_HANDLERS: dict[str, str]
 
 
 # ---------------------------------------------------------------------------
@@ -66,140 +37,240 @@ class AlertStreamConfig(BaseModel):
 class AlertStream(abc.ABC):
     """Abstract base class for alert stream implementations.
 
-    To implement a new AlertStream subclass:
+    An AlertStream instance is one connection to one broker. It has two jobs. It receives
+    alerts from the broker: a subclass writes that, in listen(). It passes each alert to the
+    handlers of the alert's topic: this class does that, in dispatch_alert(). Its options and
+    its topic handlers are given to it when it is created; it reads neither the settings nor
+    the database. Starting a stream, and starting it again after a failure, is not a job of
+    this class: the code that calls listen() does that.
 
-    1. Define a Pydantic config model (subclass of AlertStreamConfig) that declares
-       all required and optional configuration fields. Pydantic handles validation
-       and produces error messages for misconfigured streams.
+    What you write in a subclass:
 
-    2. Set class variables:
+    1. A configuration class: a subclass of pydantic.BaseModel whose fields are the keys of
+       the stream's OPTIONS in ALERT_STREAMS (connection, credentials, group ID). Pydantic
+       validates the options when the stream is created, and its error message names each
+       field that is missing or has the wrong type. For example::
+
+           class MyStreamConfig(BaseModel):
+               URL: str
+               USERNAME: str
+               PASSWORD: str
+               START_POSITION: str = 'LATEST'
+
+       The topics of a stream and their handlers are not options. They are the
+       topic_handlers argument of the constructor.
+
+    2. Two class variables:
          configuration_class = MyStreamConfig
          STREAM_NAME = 'mystream'           # short canonical name, unique per stream
 
-    3. Implement listen() -> None. This method is not expected to return. It should:
-         a. Connect to the stream using credentials from self.config
-         b. Subscribe to the topics in self.config.TOPIC_HANDLERS
-         c. Dispatch each incoming alert to its handler. Alert handlers should
-            use the following function signature:
-              self.alert_handler[topic](raw_alert, alert_stream=self, topic=topic)
-            Include any stream-specific extras as named keyword args (e.g. metadata=metadata).
-            Handlers use **kwargs to absorb extras they do not need.
+    3. listen() -> None. It connects to the broker once and receives alerts until a stop is
+       requested. For example::
 
-    The alert_stream=self argument provides dependency injection: one generic handler
-    function can serve every stream, because it receives the stream instance and can
-    use its configuration or stream-specific helpers without knowing which stream it
-    is working with.
+           def listen(self) -> None:
+               broker_consumer = BrokerConsumer(self.config.URL, self.config.USERNAME, self.config.PASSWORD)
+               broker_consumer.subscribe(self.get_subscription_topics())
+               try:
+                   while not self.stop_requested:
+                       message = broker_consumer.poll(timeout=1.0)
+                       if message is not None:
+                           self.dispatch_alert(message.topic(), message.value())
+               finally:
+                   broker_consumer.close()
+
+    4. Optionally, an override of get_subscription_topics() and get_handlers_for_topic(), for
+       a broker whose topics can be given as patterns that match several topics. The defaults
+       in this class use each key of topic_handlers as the exact name of one topic.
+
+    What you call from listen():
+
+    * self.config — the validated options, an instance of configuration_class.
+    * self.get_subscription_topics() — the names of the topics to subscribe to.
+    * self.stop_requested — True when the stream has been asked to stop. Receive with a
+      timeout of about one second and check it after each receive. When it is True, close
+      the client and return.
+    * self.dispatch_alert(topic, raw_alert) — passes one alert to the handlers of its topic.
+      Pass anything else the broker delivers with an alert as a keyword argument (e.g.
+      metadata=metadata).
+
+    What the code that runs a stream calls (the readstreams command):
+
+    * The constructor, with the topic handlers and the options.
+    * listen(), in a thread of its own. When listen() raises, or returns although no stop
+      was requested, it is called again after a delay. listen() therefore does not reconnect
+      after a failure.
+    * request_stop(), from another thread, to make listen() return. An instance that was
+      stopped is not started again; a new instance is created.
     """
-    # The settings.ALERT_STREAMS OPTIONS dictionary for this stream will be validated
-    # according to the AlertStreamConfig subclass specified here.
-    configuration_class: ClassVar[type[AlertStreamConfig]]
+    # in your subclass, specify a pydantic.BaseModel subclass to validate your
+    # settings.ALERT_STREAMS OPTIONS dictionary.
+    configuration_class: ClassVar[type[BaseModel]]
 
-    # Short canonical name for this stream. Must be unique across all configured
-    # streams; downstream consumers (dashboards, persistence layers) key
-    # per-stream behavior on it.
+    # in your subclass, specify a unique (across configured streams) name for your stream
     STREAM_NAME: ClassVar[str]
 
-    # True on mock/stub streams that generate simulated demo alerts (rather than
-    # connecting to the real broker). Lets consumers (e.g. a status dashboard)
-    # visually flag streams that aren't showing real data.
-    IS_MOCK: ClassVar[bool] = False
-
-    # Seconds run() waits before restarting listen() after it returns or raises.
-    # This is the reconnect backoff shared by every stream; a subclass may override
-    # it for a broker that needs a longer delay between connection attempts.
+    # wait this long to restart your listen() method if it returns or raises
     RESTART_DELAY_SECONDS: ClassVar[float] = 30.0
 
-    def __init__(self, **kwargs: Any) -> None:
-        # read and validate the alertstream configuration
-        self.config: AlertStreamConfig = self.configuration_class(**kwargs)
+    def __init__(self, *, topic_handlers: dict[str, list[AlertHandler]], **kwargs: Any) -> None:
+        """Validate the options and keep the topic handlers. No network request is made here.
 
-        # Convert TOPIC_HANDLERS dotted-path strings to callable functions.
-        self.alert_handler: dict[str, Callable] = self._process_topic_handlers()
-
-    def _get_stream_classname(self) -> str:
-        """Return the qualified class name of this AlertStream subclass.
-
-        This is just a way to get the name of the subclass.
-        """
-        return type(self).__qualname__
-
-    def _process_topic_handlers(self) -> dict[str, Callable]:
-        """Import and return handler callables from the TOPIC_HANDLERS configuration.
-
-        This is a step in the AlertStream instantiation:
-
-        In settings.py, the TOPIC_HANDLERS dictionary of each stream's OPTIONS maps
-        a topic to a dotted-path string specifying the alert handler for that topic's
-        alerts. This method converts the dotted-path string to a Callable.
-
-        Returns:
-            A dict mapping topic name strings to callable handler functions.
+        Args:
+            topic_handlers: For each topic to subscribe to, the handler functions to call, in
+                this order, for each alert that arrives on the topic. Each handler must be a
+                function, as every handler registered with ``@alerthandler`` is: a log message
+                names a handler by its dotted path (``module.function``).
+            **kwargs: The ``OPTIONS`` of the stream's ``ALERT_STREAMS`` entry, passed as keyword
+                arguments. ``configuration_class`` validates them, and the result is kept as
+                ``self.config``.
 
         Raises:
-            ImproperlyConfigured: if any handler dotted-path cannot be imported.
+            pydantic.ValidationError: If the options do not fit ``configuration_class``.
         """
-        alert_handler = {}
-        for topic, callable_string in self.config.TOPIC_HANDLERS.items():
-            try:
-                alert_handler[topic] = import_string(callable_string)
-            except ImportError as err:
-                msg = (
-                    f'Could not import handler "{callable_string}" for topic "{topic}" '
-                    f'in {self._get_stream_classname()}. Check your TOPIC_HANDLERS setting. '
-                    f'Error: {err}'
-                )
-                raise ImproperlyConfigured(msg) from err
-        return alert_handler
+        # read and validate the alertstream configuration
+        self.config: BaseModel = self.configuration_class(**kwargs)
+
+        # mapping from a topic to a list of alert handlers
+        self.alert_handlers: dict[str, list[AlertHandler]] = {
+            topic: list(handlers) for topic, handlers in topic_handlers.items()
+        }
+
+        # Set by request_stop(). listen() reads it with stop_requested.
+        self._stop_event = threading.Event()
+
+    # ----- what a subclass implements -----
 
     @abc.abstractmethod
     def listen(self) -> None:
-        """Consume alerts for a single connect-and-consume session.
+        """Connect to the broker once and receive alerts until a stop is requested.
 
-        In normal operation this method does not return — it connects once and
-        consumes indefinitely. It IS, however, allowed to raise on a broker drop,
-        auth failure, deserialization error, etc.: run() supervises listen() and
-        restarts it after a backoff, so implementations should NOT add their own
-        reconnect/restart loops. Connection resilience lives once, in run().
+        An implementation should:
+          1. Connect to the broker using the options in self.config.
+          2. Subscribe to the topics that self.get_subscription_topics() returns.
+          3. Receive with a timeout of about one second, and check self.stop_requested after
+             each receive. When it is True, close the client and return. A client that is
+             closed leaves its consumer group at once; a client that is not closed stays a
+             member of the group until the broker's session timeout.
+          4. Pass each alert to its handlers with:
 
-        Implementations should:
-          1. Connect to the stream using credentials from self.config
-          2. Subscribe to the topics in self.config.TOPIC_HANDLERS (the topic
-             keys are also available via self.alert_handler.keys())
-          3. For each incoming alert, dispatch to the handler using the unified
-             calling convention:
+               self.dispatch_alert(topic, raw_alert)
 
-               self.alert_handler[topic](raw_alert, alert_stream=self, topic=topic)
+             Pass anything else the broker delivers with an alert as a keyword argument:
 
-          The alert_stream=self argument injects this AlertStream instance so that
-          handlers can use its configuration or stream-specific helpers without
-          knowing the specific stream type (dependency injection via keyword argument).
+               self.dispatch_alert(topic, raw_alert, metadata=metadata)  # Hopskotch example
 
-          Pass any additional stream-specific context as named keyword arguments:
-
-               self.alert_handler[topic](raw_alert, alert_stream=self, topic=topic,
-                                         metadata=metadata)  # Hopskotch example
-
-          Handlers absorb extras they do not need via **kwargs.
+        This method is allowed to raise (the broker closed the connection, the credentials
+        were refused, an alert could not be decoded). The code that called listen() logs the
+        exception and calls listen() again after a delay, so an implementation should NOT
+        contain its own loop that reconnects. A handler that raises does not end listen():
+        dispatch_alert() catches and logs that exception.
         """
         pass  # implement me in your subclass
 
-    def run(self) -> None:
-        """Supervise listen(), restarting it forever so a stream can't die silently.
+    # ----- what a subclass may override -----
 
-        readstreams launches this (not listen() directly) in one thread per stream.
+    def get_handlers_for_topic(self, topic: str) -> list[AlertHandler]:
+        """Return the handlers for an alert that arrived on the given topic.
+
+        This base class looks up the topic by its exact name. Override this in a stream class
+        whose ``topic_handlers`` keys can be patterns that match several topics.
+
+        Args:
+            topic: The name of the topic an alert arrived on.
+
+        Returns:
+            The handlers, in the order they are called. Empty list when the topic has none.
+        """
+        return self.alert_handlers.get(topic, [])
+
+    def get_subscription_topics(self) -> list[str]:
+        """Return the names of the topics to subscribe to.
+
+        This base class returns the keys of ``topic_handlers``. Override this in a stream
+        class whose keys can be patterns: return the names of the topics the patterns match.
+
+        Returns:
+            The topic names.
+        """
+        return list(self.alert_handlers)
+
+    # ----- what this base class supplies to listen() -----
+
+    @property
+    def stop_requested(self) -> bool:
+        """True after request_stop() has been called. listen() then closes its client and returns."""
+        return self._stop_event.is_set()
+
+    def dispatch_alert(self, topic: str, raw_alert: Any, **kwargs: Any) -> None:
+        """Pass one alert to each handler of its topic. listen() calls this for every alert.
+
+        Each handler is called as
+        ``handler(raw_alert, alert_stream=self, topic=topic, **kwargs)``.
+
+        NB: The two calls to ``django.db.close_old_connections()`` mimic the way Django brackets
+        an HTTP request.
+         - When ``CONN_MAX_AGE`` is set to the Django default of 0, a stream holds no open
+           database connection while it waits for the next alert.
+         - With a ``CONN_MAX_AGE`` > 0, the connection is kept open during the wait for the next
+           alert and the call to ``djano.db.close_old_connections()` before the handlers
+           (at the beginning of the method) closes the connection if it has become older than
+           ``CONN_MAX_AGE``.
+
+        Args:
+            topic: The name of the topic the alert arrived on.
+            raw_alert: The alert as the stream's client library delivered it.
+            **kwargs: Anything else that listen() received with the alert and passes on to the
+                handlers, as keyword arguments (Hopskotch passes ``metadata``).
+        """
+        close_old_connections()  # django.db.close_old_connections()
+
+        subclass_name = type(self).__qualname__
+        handlers = self.get_handlers_for_topic(topic)
+
+        if not handlers:
+            # not expected because a stream subscribes only to topics that have handlers
+            logger.warning(
+                f'{subclass_name}: an alert arrived on topic "{topic}", which has no handler. '
+                f'The alert is not handled.'
+            )
+
+        # Call each handler. An exception from one handler is logged, and the next is called.
+        for handler in handlers:
+            try:
+                handler(raw_alert, alert_stream=self, topic=topic, **kwargs)
+            except Exception as error:
+                logger.exception(
+                    f'{subclass_name}: handler {get_alert_handler_path(handler)} raised '
+                    f'{type(error).__name__} for an alert on topic "{topic}": {error}'
+                )
+
+        close_old_connections()  # django.db.close_old_connections()
+
+    # ----- methods that readstreams calls to run and stop this stream -----
+
+    def request_stop(self) -> None:
+        """Ask this stream to stop listening. This can be called from any thread.
+
+        The call returns at once. listen() sees the request the next time it checks
+        ``stop_requested``, closes its client and returns.
+        """
+        self._stop_event.set()
+
+    def run(self) -> None:
+        """Wrapper for listen(), restarting it forever so a stream can't die silently.
+
+        This wrapper logs any failure and restarts listen() after RESTART_DELAY_SECONDS.
+
+        readstreams calls run(), not listen() directly, in one thread per stream.
         Because each listen() runs in a bare Thread with no restart, an exception that
         escapes listen() would otherwise kill that one stream permanently — and
         silently — while the other streams keep running.
-
-        This wrapper logs any failure and restarts listen() after RESTART_DELAY_SECONDS,
-        giving every stream automatic reconnect-on-error for free. Only Exception is
-        caught, so KeyboardInterrupt / SystemExit still propagate for a clean shutdown.
         """
         while True:
             try:
-                self.listen()
-                # listen() is documented as not returning in normal operation; if it
-                # does, the session ended (e.g. the consumer was closed) — restart it.
+                self.listen()  # not intended to return
+                # if listen() does return, somehow the session ended (e.g. the consumer was closed).
+                # So, log warning and restart it.
                 logger.warning(
                     f'{self.STREAM_NAME}: listen() returned; restarting in {self.RESTART_DELAY_SECONDS}s.'
                 )
