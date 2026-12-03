@@ -1,0 +1,125 @@
+"""Tests for tom_alertstreams/alertstreams/gcn.py.
+
+No test connects to GCN: ``gcn_kafka.Consumer`` is replaced by a mock. The tests need the
+gcn-kafka client library to be installed (the ``gcn`` extra), because the module imports it.
+"""
+from __future__ import annotations
+
+import logging
+from unittest.mock import Mock, patch
+
+from pydantic import ValidationError
+
+from django.test import SimpleTestCase
+
+from tom_alertstreams.alert_handlers import log_alert
+from tom_alertstreams.alertstreams.gcn import GCNKafkaAlertStream
+
+logger = logging.getLogger(__name__)
+
+# The gcn module's dotted path. It is the name of the module's logger (for assertLogs) and the
+# first part of the patch target for the Consumer class.
+GCN_MODULE = 'tom_alertstreams.alertstreams.gcn'
+
+GCN_OPTIONS = {
+    'GCN_KAFKA_CLIENT_ID': 'not-a-real-client-id',
+    'GCN_KAFKA_CLIENT_SECRET': 'not-a-real-client-secret',
+    'KAFKA_CONFIG': {'group.id': 'group-id-for-tests'},
+}
+
+
+class GCNConfigTest(SimpleTestCase):
+    """GCNConfig refuses a client ID or client secret that is an empty string."""
+
+    def test_empty_client_id_is_refused_with_the_option_name(self) -> None:
+        options_with_empty_client_id = {**GCN_OPTIONS, 'GCN_KAFKA_CLIENT_ID': ''}
+
+        with self.assertRaises(ValidationError) as raised:
+            GCNKafkaAlertStream(topic_handlers={}, **options_with_empty_client_id)
+
+        self.assertIn('GCN_KAFKA_CLIENT_ID', str(raised.exception))
+
+
+class GCNKafkaAlertStreamListenTest(SimpleTestCase):
+    """listen() connects with the options, dispatches each alert, and closes the consumer."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        # Replace the Consumer class that the gcn module imported, so listen() connects to nothing.
+        consumer_class_patcher = patch(f'{GCN_MODULE}.Consumer')
+        self.consumer_class_mock = consumer_class_patcher.start()
+        self.addCleanup(consumer_class_patcher.stop)
+        self.gcn_consumer_mock = self.consumer_class_mock.return_value
+
+        self.alert_stream = GCNKafkaAlertStream(topic_handlers={'gcn.heartbeat': [log_alert]}, **GCN_OPTIONS)
+
+        # Replace dispatch_alert() on this instance: these tests are about what listen() passes
+        # to it. tests.py tests dispatch_alert() itself.
+        dispatch_alert_patcher = patch.object(self.alert_stream, 'dispatch_alert')
+        self.dispatch_alert_mock = dispatch_alert_patcher.start()
+        self.addCleanup(dispatch_alert_patcher.stop)
+
+    def make_consume_return_once(self, messages: list[Mock]) -> None:
+        """Make the consumer's consume() return the given messages and request a stop.
+
+        listen() then handles the messages and returns, because it checks stop_requested
+        before each call of consume().
+        """
+        def consume(timeout: float) -> list[Mock]:
+            self.alert_stream.request_stop()
+            return messages
+
+        self.gcn_consumer_mock.consume.side_effect = consume
+
+    def test_connects_with_the_options_and_subscribes_to_the_topics_that_have_handlers(self) -> None:
+        self.make_consume_return_once([])
+
+        self.alert_stream.listen()
+
+        self.consumer_class_mock.assert_called_once_with(
+            config={'group.id': 'group-id-for-tests'},
+            client_id='not-a-real-client-id',
+            client_secret='not-a-real-client-secret',
+            domain='gcn.nasa.gov',
+        )
+        self.gcn_consumer_mock.subscribe.assert_called_once_with(['gcn.heartbeat'])
+
+    def test_alert_bytes_are_dispatched_with_the_topic_and_the_message(self) -> None:
+        message = Mock()
+        message.error.return_value = None
+        message.topic.return_value = 'gcn.heartbeat'
+        message.value.return_value = b'{"alert_datetime": "2026-12-03T00:00:00Z"}'
+        self.make_consume_return_once([message])
+
+        self.alert_stream.listen()
+
+        self.dispatch_alert_mock.assert_called_once_with(
+            'gcn.heartbeat', b'{"alert_datetime": "2026-12-03T00:00:00Z"}', message=message
+        )
+
+    def test_message_that_is_a_kafka_error_is_logged_and_not_dispatched(self) -> None:
+        error_message = Mock()
+        error_message.error.return_value.name.return_value = 'UNKNOWN_TOPIC_OR_PART'
+        error_message.error.return_value.str.return_value = 'Subscribed topic not available'
+        self.make_consume_return_once([error_message])
+
+        with self.assertLogs(GCN_MODULE, level='ERROR') as captured_logs:
+            self.alert_stream.listen()
+
+        self.assertIn('UNKNOWN_TOPIC_OR_PART', captured_logs.records[0].getMessage())
+        self.dispatch_alert_mock.assert_not_called()
+
+    def test_consumer_is_closed_when_a_stop_is_requested(self) -> None:
+        self.make_consume_return_once([])
+
+        self.alert_stream.listen()
+
+        self.gcn_consumer_mock.close.assert_called_once_with()
+
+    def test_consumer_is_closed_when_consume_raises(self) -> None:
+        self.gcn_consumer_mock.consume.side_effect = RuntimeError('the connection was lost')
+
+        with self.assertRaises(RuntimeError):
+            self.alert_stream.listen()
+
+        self.gcn_consumer_mock.close.assert_called_once_with()

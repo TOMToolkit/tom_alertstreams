@@ -1,7 +1,6 @@
 """The AlertStream base class and the functions that read ALERT_STREAMS.
 
 tom_alertstreams listens to streams and dispatches alerts to handlers.
-It has no broker client code, Django models, or UI.
 
 * ``AlertStream`` — the abstract base class each stream implements (``listen()``).
   The base class supplies ``dispatch_alert()``, which passes one alert to the handlers of
@@ -212,7 +211,7 @@ class AlertStream(abc.ABC):
          - When ``CONN_MAX_AGE`` is set to the Django default of 0, a stream holds no open
            database connection while it waits for the next alert.
          - With a ``CONN_MAX_AGE`` > 0, the connection is kept open during the wait for the next
-           alert and the call to ``djano.db.close_old_connections()` before the handlers
+           alert and the call to ``django.db.close_old_connections()`` before the handlers
            (at the beginning of the method) closes the connection if it has become older than
            ``CONN_MAX_AGE``.
 
