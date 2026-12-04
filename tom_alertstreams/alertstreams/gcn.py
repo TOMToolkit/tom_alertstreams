@@ -47,7 +47,7 @@ class GCNKafkaAlertStream(AlertStream):
     An ALERT_STREAMS entry::
 
         {
-            'NAME': 'tom_alertstreams.alertstreams.gcn.GCNKafkaAlertStream',
+            'STREAM_CLASS_PATH': 'tom_alertstreams.alertstreams.gcn.GCNKafkaAlertStream',
             'OPTIONS': {
                 'GCN_KAFKA_CLIENT_ID': os.environ.get('GCN_KAFKA_CLIENT_ID', ''),
                 'GCN_KAFKA_CLIENT_SECRET': os.environ.get('GCN_KAFKA_CLIENT_SECRET', ''),
@@ -57,6 +57,7 @@ class GCNKafkaAlertStream(AlertStream):
     """
     configuration_class = GCNConfig
     STREAM_NAME = 'gcn'
+    DEFAULT_TOPICS = ('gcn.heartbeat',)
     config: GCNConfig  # specify type of this base class property in this subclass
 
     def listen(self) -> None:

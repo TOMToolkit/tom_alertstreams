@@ -111,6 +111,10 @@ class AlertStream(abc.ABC):
     # wait this long to restart your listen() method if it returns or raises
     RESTART_DELAY_SECONDS: ClassVar[float] = 30.0
 
+    # in your subclass, optionally specify the topics that are mapped to the log_alert handler
+    # when the stream's AlertStreamState record is created
+    DEFAULT_TOPICS: ClassVar[tuple[str, ...]] = ()
+
     def __init__(self, *, topic_handlers: dict[str, list[AlertHandler]], **kwargs: Any) -> None:
         """Validate the options and keep the topic handlers. No network request is made here.
 

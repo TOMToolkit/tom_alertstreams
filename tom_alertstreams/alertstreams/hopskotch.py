@@ -57,7 +57,7 @@ class HopskotchAlertStream(AlertStream):
     An ALERT_STREAMS entry::
 
         {
-            'NAME': 'tom_alertstreams.alertstreams.hopskotch.HopskotchAlertStream',
+            'STREAM_CLASS_PATH': 'tom_alertstreams.alertstreams.hopskotch.HopskotchAlertStream',
             'OPTIONS': {
                 'URL': 'kafka://kafka.scimma.org/',
                 'GROUP_ID': os.environ.get('SCIMMA_AUTH_USERNAME', '') + '-my-tom',
@@ -68,6 +68,7 @@ class HopskotchAlertStream(AlertStream):
     """
     configuration_class = HopskotchConfig
     STREAM_NAME = 'hopskotch'
+    DEFAULT_TOPICS = ('sys.heartbeat',)
     config: HopskotchConfig  # specify type of this base class property in this subclass
 
     # listen() waits at least this long between two checks of whether the broker has a new topic
