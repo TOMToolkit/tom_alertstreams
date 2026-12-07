@@ -5,6 +5,7 @@ when a stop is requested. No test connects to a broker.
 """
 from __future__ import annotations
 
+import datetime
 import io
 import logging
 import signal
@@ -13,13 +14,16 @@ from unittest.mock import Mock, patch
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.test import SimpleTestCase, TestCase, override_settings
+from django.utils import timezone
 
 from tom_alertstreams.alert_handlers import log_alert
 from tom_alertstreams.models import AlertStreamState, TopicHandlerMapping
 from tom_alertstreams.services.alert_stream_threads import (
     AlertStreamThread,
+    invalidate_reported_statuses,
     start_and_stop_alert_stream_threads,
     stop_alert_stream_threads,
+    write_reported_statuses,
 )
 from tom_alertstreams.tests.tests import FAKE_OPTIONS, FakeAlertStream
 
@@ -51,11 +55,29 @@ class AlertStreamThreadTest(SimpleTestCase):
             self.fake_alert_stream.request_stop()
         self.fake_alert_stream.listen = Mock(side_effect=raise_then_request_stop)
 
+        fake_alert_stream_thread = AlertStreamThread(self.fake_alert_stream)
         with self.assertLogs(ALERT_STREAM_THREADS_MODULE, level='ERROR') as captured_logs:
-            AlertStreamThread(self.fake_alert_stream).run()
+            fake_alert_stream_thread.run()
 
         self.assertEqual(self.fake_alert_stream.listen.call_count, 2)
         self.assertIn('FakeAlertStream: listen() raised RuntimeError: broker connection lost', captured_logs.output[0])
+        # The error is kept. listen_failed is False again, because the second call of listen() did not raise.
+        self.assertEqual(fake_alert_stream_thread.last_error, 'RuntimeError: broker connection lost')
+        self.assertIsNotNone(fake_alert_stream_thread.last_error_time)
+        self.assertFalse(fake_alert_stream_thread.listen_failed)
+
+    def test_listen_failed_is_true_while_the_thread_waits_to_call_listen_again(self) -> None:
+        self.fake_alert_stream.listen = Mock(side_effect=RuntimeError('broker connection lost'))
+        # The stop is requested during the wait that follows the exception, so run() ends there.
+        self.fake_alert_stream.wait_for_stop = Mock(
+            side_effect=lambda timeout_seconds: self.fake_alert_stream.request_stop()
+        )
+
+        fake_alert_stream_thread = AlertStreamThread(self.fake_alert_stream)
+        with self.assertLogs(ALERT_STREAM_THREADS_MODULE, level='ERROR'):
+            fake_alert_stream_thread.run()
+
+        self.assertTrue(fake_alert_stream_thread.listen_failed)
 
     def test_listen_that_returned_although_no_stop_was_requested_is_called_again(self) -> None:
         def return_then_request_stop() -> None:
@@ -177,6 +199,100 @@ class StartAndStopAlertStreamThreadsTest(TestCase):
         self.assertFalse(fake_alert_stream_thread.is_alive())
 
 
+@override_settings(ALERT_STREAMS=[FAKE_ENTRY])
+class WriteReportedStatusesTest(TestCase):
+    """write_reported_statuses() writes what readstreams does with each stream of ALERT_STREAMS."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.alert_stream_threads: dict[str, AlertStreamThread] = {}
+        self.addCleanup(stop_alert_stream_threads, self.alert_stream_threads)
+
+        # The record of the fake stream: active, with one mapping, and with an error of an earlier run.
+        self.time_of_earlier_error = timezone.now() - datetime.timedelta(days=1)
+        self.fake_stream_state = AlertStreamState.objects.create(
+            stream_class_path=FAKE_CLASS_PATH,
+            last_error='ValueError: an error of an earlier run',
+            last_error_time=self.time_of_earlier_error,
+        )
+        TopicHandlerMapping.objects.create(
+            stream_state=self.fake_stream_state, topic='fake.topic', handler=LOG_ALERT_PATH
+        )
+
+    def test_running_stream_is_reported_as_listening_and_the_report_is_valid_for_the_given_time(self) -> None:
+        start_and_stop_alert_stream_threads(self.alert_stream_threads)
+
+        write_reported_statuses(self.alert_stream_threads, report_valid_seconds=15)
+
+        self.fake_stream_state.refresh_from_db()
+        self.assertEqual(self.fake_stream_state.reported_status, AlertStreamState.ReportedStatus.LISTENING)
+        self.assertEqual(
+            self.fake_stream_state.reported_status_valid_until - self.fake_stream_state.reported_status_time,
+            datetime.timedelta(seconds=15),
+        )
+        self.assertTrue(self.fake_stream_state.reported_status_is_valid())
+        # The thread has had no error, so the error of the earlier run is kept.
+        self.assertEqual(self.fake_stream_state.last_error, 'ValueError: an error of an earlier run')
+        self.assertEqual(self.fake_stream_state.last_error_time, self.time_of_earlier_error)
+
+    def test_stream_whose_listen_raised_is_reported_as_error_with_the_exception_and_its_time(self) -> None:
+        # A thread as it is while it waits to call listen() again. It is not started.
+        time_of_error = timezone.now()
+        fake_alert_stream_thread = AlertStreamThread(FakeAlertStream(topic_handlers={}, **FAKE_OPTIONS))
+        fake_alert_stream_thread.listen_failed = True
+        fake_alert_stream_thread.last_error = 'RuntimeError: broker connection lost'
+        fake_alert_stream_thread.last_error_time = time_of_error
+        self.alert_stream_threads[FAKE_CLASS_PATH] = fake_alert_stream_thread
+
+        write_reported_statuses(self.alert_stream_threads, report_valid_seconds=15)
+
+        self.fake_stream_state.refresh_from_db()
+        self.assertEqual(self.fake_stream_state.reported_status, AlertStreamState.ReportedStatus.ERROR)
+        self.assertEqual(self.fake_stream_state.last_error, 'RuntimeError: broker connection lost')
+        self.assertEqual(self.fake_stream_state.last_error_time, time_of_error)
+
+    def test_stream_that_is_not_active_is_reported_as_stopped(self) -> None:
+        self.fake_stream_state.active = False
+        self.fake_stream_state.save()
+        start_and_stop_alert_stream_threads(self.alert_stream_threads)
+
+        write_reported_statuses(self.alert_stream_threads, report_valid_seconds=15)
+
+        self.fake_stream_state.refresh_from_db()
+        self.assertEqual(self.fake_stream_state.reported_status, AlertStreamState.ReportedStatus.STOPPED)
+
+    def test_active_stream_with_no_mapping_is_reported_as_no_topic_handler_mappings(self) -> None:
+        self.fake_stream_state.topic_handler_mappings.all().delete()
+        start_and_stop_alert_stream_threads(self.alert_stream_threads)
+
+        write_reported_statuses(self.alert_stream_threads, report_valid_seconds=15)
+
+        self.fake_stream_state.refresh_from_db()
+        self.assertEqual(
+            self.fake_stream_state.reported_status, AlertStreamState.ReportedStatus.NO_TOPIC_HANDLER_MAPPINGS
+        )
+
+    def test_record_of_a_stream_that_is_not_in_alert_streams_gets_no_report(self) -> None:
+        other_stream_state = AlertStreamState.objects.create(stream_class_path='my_tom.alertstreams.MyAlertStream')
+
+        write_reported_statuses(self.alert_stream_threads, report_valid_seconds=15)
+
+        other_stream_state.refresh_from_db()
+        self.assertEqual(other_stream_state.reported_status, '')
+        self.assertIsNone(other_stream_state.reported_status_time)
+
+    def test_invalidate_reported_statuses_ends_the_validity_of_the_last_report(self) -> None:
+        start_and_stop_alert_stream_threads(self.alert_stream_threads)
+        write_reported_statuses(self.alert_stream_threads, report_valid_seconds=15)
+
+        invalidate_reported_statuses()
+
+        self.fake_stream_state.refresh_from_db()
+        self.assertFalse(self.fake_stream_state.reported_status_is_valid())
+        # The status that was reported last is kept.
+        self.assertEqual(self.fake_stream_state.reported_status, AlertStreamState.ReportedStatus.LISTENING)
+
+
 class ReadstreamsListenTest(TestCase):
     """``readstreams`` with no sub-command.
 
@@ -214,6 +330,11 @@ class ReadstreamsListenTest(TestCase):
         self.assertIn("FakeAlertStream: started, with the topics ['fake.topic'].", captured_logs.output[0])
         self.assertIn('Stopping the alert streams.', captured_logs.output[1])
         self.assertIn('FakeAlertStream: stopped.', captured_logs.output[2])
+        # The report that the command wrote after it started the stream. The command ended its
+        # validity when it stopped.
+        fake_stream_state.refresh_from_db()
+        self.assertEqual(fake_stream_state.reported_status, AlertStreamState.ReportedStatus.LISTENING)
+        self.assertFalse(fake_stream_state.reported_status_is_valid())
 
     @override_settings(ALERT_STREAMS=[FAKE_ENTRY])
     def test_record_of_an_entry_that_has_none_is_created(self) -> None:

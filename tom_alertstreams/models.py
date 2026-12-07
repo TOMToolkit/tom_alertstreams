@@ -13,12 +13,24 @@ from __future__ import annotations
 import logging
 
 from django.db import models
+from django.utils import timezone
 
 logger = logging.getLogger(__name__)
 
 
 class AlertStreamState(models.Model):
-    """The dynamic configuration of one stream. There is one record for each ALERT_STREAMS entry."""
+    """The dynamic configuration of one stream. There is one record for each ALERT_STREAMS entry.
+
+    ``readstreams`` also writes to the record what it does with the stream (the fields from
+    ``reported_status`` on). It writes a new report every few seconds while it runs.
+    """
+
+    class ReportedStatus(models.TextChoices):
+        LISTENING = 'listening', 'listening'
+        ERROR = 'error', 'error'  # listen() raised, and is called again after a delay
+        STOPPED = 'stopped', 'stopped'  # the stream is not active
+        NO_TOPIC_HANDLER_MAPPINGS = 'no_topic_handler_mappings', 'no topic-handler mapping'
+
     stream_class_path = models.CharField(
         max_length=255,
         unique=True,
@@ -26,8 +38,34 @@ class AlertStreamState(models.Model):
     )
     active = models.BooleanField(default=True, help_text='Whether readstreams listens to this stream.')
 
+    # Only readstreams writes the fields below (services/alert_stream_threads.py).
+    reported_status = models.CharField(
+        max_length=32,
+        choices=ReportedStatus.choices,
+        blank=True,
+        default='',
+        help_text='What readstreams does with the stream. Empty when readstreams has not reported.',
+    )
+    reported_status_time = models.DateTimeField(
+        null=True, blank=True, help_text='When readstreams wrote the reported status.'
+    )
+    reported_status_valid_until = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text='The reported status is valid until this time. A readstreams that runs writes a new one before it.',
+    )
+    last_error = models.TextField(blank=True, default='', help_text='The last exception that listen() raised.')
+    last_error_time = models.DateTimeField(null=True, blank=True, help_text='When listen() raised it.')
+
     def __str__(self) -> str:
         return self.stream_class_path
+
+    def reported_status_is_valid(self) -> bool:
+        """Return whether ``reported_status`` says what readstreams does with the stream now.
+
+        It does not when readstreams has not reported, or is no longer running.
+        """
+        return self.reported_status_valid_until is not None and timezone.now() < self.reported_status_valid_until
 
 
 class TopicHandlerMapping(models.Model):

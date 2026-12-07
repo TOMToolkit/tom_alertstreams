@@ -1,10 +1,12 @@
 """Tests for tom_alertstreams/models.py."""
 from __future__ import annotations
 
+import datetime
 import logging
 
 from django.db import IntegrityError
-from django.test import TestCase
+from django.test import SimpleTestCase, TestCase
+from django.utils import timezone
 
 from tom_alertstreams.models import AlertStreamState, TopicHandlerMapping
 
@@ -38,3 +40,15 @@ class TopicHandlerMappingTest(TestCase):
             TopicHandlerMapping.objects.create(
                 stream_state=self.alert_stream_state, topic='gcn.heartbeat', handler=LOG_ALERT_PATH
             )
+
+
+class ReportedStatusIsValidTest(SimpleTestCase):
+    """AlertStreamState.reported_status_is_valid()."""
+
+    def test_status_is_valid_until_the_time_that_readstreams_wrote_with_it(self) -> None:
+        one_minute_from_now = timezone.now() + datetime.timedelta(minutes=1)
+        one_minute_ago = timezone.now() - datetime.timedelta(minutes=1)
+
+        self.assertFalse(AlertStreamState(reported_status_valid_until=None).reported_status_is_valid())
+        self.assertTrue(AlertStreamState(reported_status_valid_until=one_minute_from_now).reported_status_is_valid())
+        self.assertFalse(AlertStreamState(reported_status_valid_until=one_minute_ago).reported_status_is_valid())

@@ -5,12 +5,16 @@ import time
 from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError, CommandParser
 from django.db import close_old_connections
+from django.utils import timezone
 
+from tom_alertstreams.models import AlertStreamState
 from tom_alertstreams.services.alert_stream_states import create_missing_alert_stream_states
 from tom_alertstreams.services.alert_stream_threads import (
     AlertStreamThread,
+    invalidate_reported_statuses,
     start_and_stop_alert_stream_threads,
     stop_alert_stream_threads,
+    write_reported_statuses,
 )
 from tom_alertstreams.services.configuration_checks import find_configuration_problems
 
@@ -29,6 +33,9 @@ class Command(BaseCommand):
         subcommand_parsers.add_parser(
             'check', help='Print the problems in the alert stream configuration, then exit.'
         )
+        subcommand_parsers.add_parser(
+            'list', help='Print the state of each alert stream and its topic-handler mappings, then exit.'
+        )
 
     def print_configuration_problems(self) -> None:
         """Print each problem that the configuration checks find.
@@ -46,10 +53,72 @@ class Command(BaseCommand):
         if any(configuration_problem.is_serious() for configuration_problem in configuration_problems):
             raise CommandError('The alert stream configuration has errors.')
 
+    def print_alert_stream_states(self) -> None:
+        """Print, for each ALERT_STREAMS entry, what its AlertStreamState record says about the stream."""
+        stream_class_paths = [
+            alert_streams_entry['STREAM_CLASS_PATH'] for alert_streams_entry in settings.ALERT_STREAMS
+        ]
+        alert_stream_states = {
+            alert_stream_state.stream_class_path: alert_stream_state
+            for alert_stream_state in AlertStreamState.objects.prefetch_related('topic_handler_mappings')
+        }
+
+        time_format = '%Y-%m-%d %H:%M:%S %Z'  # in the time zone of the TIME_ZONE setting
+
+        # The streams of ALERT_STREAMS that have a record, in the order of the setting.
+        for stream_class_path in stream_class_paths:
+            alert_stream_state = alert_stream_states.get(stream_class_path)
+            if alert_stream_state is None:
+                continue
+            self.stdout.write(stream_class_path)
+            self.stdout.write(f'    active: {"yes" if alert_stream_state.active else "no"}')
+
+            # The reported status, or when readstreams last reported.
+            reported_status_time = alert_stream_state.reported_status_time
+            if alert_stream_state.reported_status_is_valid():
+                reported_status = alert_stream_state.get_reported_status_display()
+                seconds_since_report = (timezone.now() - reported_status_time).total_seconds()
+                status_text = f'{reported_status} (reported {seconds_since_report:.0f} s ago)'
+            elif reported_status_time is None:
+                status_text = 'no report (readstreams has not reported)'
+            else:
+                last_report_time = timezone.localtime(reported_status_time).strftime(time_format)
+                status_text = f'no report (readstreams last reported at {last_report_time})'
+            self.stdout.write(f'    status: {status_text}')
+
+            if alert_stream_state.last_error_time is not None:
+                last_error_time = timezone.localtime(alert_stream_state.last_error_time).strftime(time_format)
+                self.stdout.write(f'    last error: {last_error_time}  {alert_stream_state.last_error}')
+
+            for topic_handler_mapping in alert_stream_state.topic_handler_mappings.all():
+                self.stdout.write(f'    {topic_handler_mapping.topic} -> {topic_handler_mapping.handler}')
+
+        # The entries that have no record, and the records that have no entry.
+        stream_class_paths_with_no_record = [
+            stream_class_path for stream_class_path in stream_class_paths
+            if stream_class_path not in alert_stream_states
+        ]
+        if stream_class_paths_with_no_record:
+            self.stdout.write('\nALERT_STREAMS entries with no state record (readstreams creates it when it starts):')
+            for stream_class_path in stream_class_paths_with_no_record:
+                self.stdout.write(f'    {stream_class_path}')
+
+        stream_class_paths_with_no_entry = [
+            stream_class_path for stream_class_path in alert_stream_states
+            if stream_class_path not in stream_class_paths
+        ]
+        if stream_class_paths_with_no_entry:
+            self.stdout.write('\nState records with no ALERT_STREAMS entry (readstreams does not read them):')
+            for stream_class_path in stream_class_paths_with_no_entry:
+                self.stdout.write(f'    {stream_class_path}')
+
     def handle(self, *args, **options):
         # 1. Check for and execute sub-commands...
         if options['subcommand'] == 'check':
             self.print_configuration_problems()
+            return
+        if options['subcommand'] == 'list':
+            self.print_alert_stream_states()
             return
 
         # 2. No sub-command: listen to the streams until Ctrl-C or SIGTERM.
@@ -71,6 +140,8 @@ class Command(BaseCommand):
                 close_old_connections()  # closes connections older than CONN_MAX_AGE
 
                 start_and_stop_alert_stream_threads(alert_stream_threads)
+                # The report is valid for three read intervals, so one late pass does not end its validity.
+                write_reported_statuses(alert_stream_threads, report_valid_seconds=3 * state_read_interval_seconds)
 
                 # when CONN_MAX_AGE = 0 (the default), close the connection just used.
                 close_old_connections()  # connections younger than CONN_MAX_AGE left open
@@ -80,3 +151,4 @@ class Command(BaseCommand):
         finally:
             # Each stream closes its client, and so leaves its consumer group, before the process ends.
             stop_alert_stream_threads(alert_stream_threads)
+            invalidate_reported_statuses()  # the last report says "listening", and no stream is now

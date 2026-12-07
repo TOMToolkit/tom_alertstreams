@@ -1,10 +1,12 @@
 """The threads in which ``readstreams`` listens to the streams: one thread for each stream."""
 from __future__ import annotations
 
+import datetime
 import logging
 import threading
 
 from django.conf import settings
+from django.utils import timezone
 from django.utils.module_loading import import_string
 
 from tom_alertstreams.alert_handler_registry import AlertHandler, registered_alert_handlers
@@ -22,16 +24,26 @@ class AlertStreamThread(threading.Thread):
         super().__init__(name=type(alert_stream).__qualname__, daemon=True)
         self.alert_stream = alert_stream
 
+        # What write_reported_statuses() reads. listen_failed is True from the time listen() raised
+        # until listen() is called again. The last error and its time are kept after that.
+        self.listen_failed = False
+        self.last_error = ''
+        self.last_error_time: datetime.datetime | None = None
+
     def run(self) -> None:
         """Call listen(). When it raises, or returns although no stop was requested, call it again after a delay."""
         subclass_name = type(self.alert_stream).__qualname__
         restart_delay_seconds = self.alert_stream.RESTART_DELAY_SECONDS
 
         while not self.alert_stream.stop_requested:
+            self.listen_failed = False
             try:
                 self.alert_stream.listen()
             except Exception as error:
                 logger.exception(f'{subclass_name}: listen() raised {type(error).__name__}: {error}')
+                self.last_error = f'{type(error).__name__}: {error}'
+                self.last_error_time = timezone.now()
+                self.listen_failed = True
 
             if not self.alert_stream.stop_requested:
                 logger.warning(f'{subclass_name}: listen() ended. It is called again in {restart_delay_seconds} s.')
@@ -105,6 +117,60 @@ def start_and_stop_alert_stream_threads(alert_stream_threads: dict[str, AlertStr
             alert_stream_threads[stream_class_path] = AlertStreamThread(alert_stream)
             alert_stream_threads[stream_class_path].start()
             logger.info(f'{stream_class.__qualname__}: started, with the topics {list(wanted_topic_handlers)}.')
+
+
+def write_reported_statuses(alert_stream_threads: dict[str, AlertStreamThread], report_valid_seconds: float) -> None:
+    """Write to the AlertStreamState record of each ALERT_STREAMS entry what ``readstreams`` does with the stream.
+
+    ``readstreams`` calls this after each call of start_and_stop_alert_stream_threads().
+
+    Args:
+        alert_stream_threads: The dict that start_and_stop_alert_stream_threads() fills.
+        report_valid_seconds: How long this report is valid. The caller makes the next call before
+            that time has passed.
+    """
+    report_time = timezone.now()
+    stream_class_paths = [alert_streams_entry['STREAM_CLASS_PATH'] for alert_streams_entry in settings.ALERT_STREAMS]
+
+    for alert_stream_state in AlertStreamState.objects.filter(stream_class_path__in=stream_class_paths):
+        alert_stream_thread = alert_stream_threads.get(alert_stream_state.stream_class_path)
+
+        # The status. A stream with no thread is not active, or it is active and has no mapping to use.
+        if alert_stream_thread is not None:
+            listen_failed = alert_stream_thread.listen_failed
+            reported_status = (
+                AlertStreamState.ReportedStatus.ERROR if listen_failed else AlertStreamState.ReportedStatus.LISTENING
+            )
+        elif alert_stream_state.active:
+            reported_status = AlertStreamState.ReportedStatus.NO_TOPIC_HANDLER_MAPPINGS
+        else:
+            reported_status = AlertStreamState.ReportedStatus.STOPPED
+
+        reported_values = {
+            'reported_status': reported_status,
+            'reported_status_time': report_time,
+            'reported_status_valid_until': report_time + datetime.timedelta(seconds=report_valid_seconds),
+        }
+        # The last error of the record is replaced only by an error of the thread that runs now.
+        if alert_stream_thread is not None and alert_stream_thread.last_error_time is not None:
+            reported_values['last_error'] = alert_stream_thread.last_error
+            reported_values['last_error_time'] = alert_stream_thread.last_error_time
+
+        # update() writes these columns only. A change of ``active`` that an admin user saves at
+        # this moment is not replaced with the value that was read above.
+        AlertStreamState.objects.filter(pk=alert_stream_state.pk).update(**reported_values)
+
+
+def invalidate_reported_statuses() -> None:
+    """Write that the reported status of each ALERT_STREAMS entry is no longer valid.
+
+    ``readstreams`` calls this when it ends, after the streams have stopped. Without it, the last
+    report stays valid until the time that was written with it.
+    """
+    stream_class_paths = [alert_streams_entry['STREAM_CLASS_PATH'] for alert_streams_entry in settings.ALERT_STREAMS]
+    AlertStreamState.objects.filter(stream_class_path__in=stream_class_paths).update(
+        reported_status_valid_until=timezone.now()
+    )
 
 
 def stop_alert_stream_threads(alert_stream_threads: dict[str, AlertStreamThread]) -> None:
