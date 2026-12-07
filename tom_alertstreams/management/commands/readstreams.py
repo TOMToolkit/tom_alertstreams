@@ -1,24 +1,27 @@
 import logging
-from threading import Thread
+import signal
+import time
 
-from django.core.exceptions import ImproperlyConfigured
+from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError, CommandParser
+from django.db import close_old_connections
 
-from tom_alertstreams.alertstreams.alertstream import get_default_alert_streams
+from tom_alertstreams.services.alert_stream_states import create_missing_alert_stream_states
+from tom_alertstreams.services.alert_stream_threads import (
+    AlertStreamThread,
+    start_and_stop_alert_stream_threads,
+    stop_alert_stream_threads,
+)
 from tom_alertstreams.services.configuration_checks import find_configuration_problems
 
 
 logger = logging.getLogger(__name__)
-# logger.setLevel(logging.DEBUG)
-logger.setLevel(logging.INFO)
 
 
 class Command(BaseCommand):
     help = 'Consume alerts from the alert streams configured in the settings.py ALERT_STREAMS'
 
-    # With this attribute, Django prints a notice before handle() when a migration has not been
-    # applied (as runserver does). This command reads the tables of tom_alertstreams/models.py.
-    requires_migrations_checks = True
+    requires_migrations_checks = True  # mimic runserver migration check behavior
 
     def add_arguments(self, parser: CommandParser) -> None:
         """Add the sub-commands. With no sub-command, readstreams listens to the streams."""
@@ -38,47 +41,42 @@ class Command(BaseCommand):
             self.stdout.write(str(configuration_problem))
         if not configuration_problems:
             self.stdout.write('The alert stream configuration has no problems.')
+        self.stdout.flush()  # flush output buffer when stdout is not a terminal
 
         if any(configuration_problem.is_serious() for configuration_problem in configuration_problems):
             raise CommandError('The alert stream configuration has errors.')
 
     def handle(self, *args, **options):
+        # 1. Check for and execute sub-commands...
         if options['subcommand'] == 'check':
             self.print_configuration_problems()
             return
 
-        logger.debug(f'readstreams.Command.handle() args: {args}')
-        logger.debug(f'readstreams.Command.handle() options: {options}')
+        # 2. No sub-command: listen to the streams until Ctrl-C or SIGTERM.
+        self.print_configuration_problems()
+        create_missing_alert_stream_states()
 
+        # SIGTERM (sent by ``kill``, ``docker stop`` and systemd) is handled as Ctrl-C is:
+        # with this handler, Python raises KeyboardInterrupt in this thread.
+        signal.signal(signal.SIGTERM, signal.default_int_handler)
+
+        # A change that an admin user makes to a stream is applied within this time.
+        state_read_interval_seconds = getattr(settings, 'ALERT_STREAMS_STATE_READ_INTERVAL_SECONDS', 5)
+
+        alert_stream_threads: dict[str, AlertStreamThread] = {}  # stream class path -> its running thread
         try:
-            alert_streams = get_default_alert_streams()
-        except ImproperlyConfigured as ex:
-            logger.error(f'{ex.__class__.__name__}: Configure alert streams in settings.py ALERT_STREAMS: {ex}')
-            exit(1)
+            while True:
+                # The two calls to close_old_connections() work similarly to the calls that Django
+                # makes before and after a web request (i.e. the Django way to manage db connections).
+                close_old_connections()  # closes connections older than CONN_MAX_AGE
 
-        # Run each alert_stream in its own Thread (sort of at the same time).
-        # Target run() (not listen()) so each stream is supervised: run() catches
-        # and logs any error from listen() and restarts it, so a single stream's
-        # broker outage can't silently kill that thread while the others continue.
-        # daemon=True so a single Ctrl-C (see the join loop below) tears everything down.
-        threads = []
-        for alert_stream in alert_streams:
-            t = Thread(target=alert_stream.run, name=alert_stream._get_stream_classname(), daemon=True)
-            t.start()
-            threads.append(t)
-            logger.info((f'read_streams {alert_stream._get_stream_classname()} TID={t.native_id} ; '
-                         f'thread identifier={t.ident}'))
+                start_and_stop_alert_stream_threads(alert_stream_threads)
 
-        # Important: Block the main thread on the stream threads instead of returning.
-        # (i.e. don't let `Command.handle()` return).
-
-        # Why: If Command.handle() returns, the interpreter enters its
-        # shutdown/finalize state. In that state, Google Cloud Pub/Sub's gRPC streaming
-        # pull silently stops delivering messages. So, Pitt-Google, for example,
-        # streams ingest nothing. Kafka-based streams are not affected.
-        try:
-            while any(thread.is_alive() for thread in threads):  # the "join loop" mentioned above
-                for thread in threads:
-                    thread.join(timeout=1.0)  # 1s timeout keeps Ctrl-C working
+                # when CONN_MAX_AGE = 0 (the default), close the connection just used.
+                close_old_connections()  # connections younger than CONN_MAX_AGE left open
+                time.sleep(state_read_interval_seconds)
         except KeyboardInterrupt:
-            logger.info('readstreams: KeyboardInterrupt received; shutting down.')
+            logger.info('Stopping the alert streams.')
+        finally:
+            # Each stream closes its client, and so leaves its consumer group, before the process ends.
+            stop_alert_stream_threads(alert_stream_threads)

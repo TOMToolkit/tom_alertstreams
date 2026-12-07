@@ -146,6 +146,23 @@ class FindConfigurationProblemsTest(TestCase):
 
         self.assertEqual(find_configuration_problems(), [])
 
+    @override_settings(ALERT_STREAMS=[GCN_ENTRY])
+    def test_mapping_whose_handler_is_not_registered_is_a_warning(self) -> None:
+        gcn_stream_state = AlertStreamState.objects.create(stream_class_path=GCN_CLASS_PATH)
+        TopicHandlerMapping.objects.create(
+            stream_state=gcn_stream_state, topic='gcn.heartbeat', handler=LOG_ALERT_PATH
+        )
+        TopicHandlerMapping.objects.create(
+            stream_state=gcn_stream_state, topic='gcn.circulars', handler='my_app.alert_handlers.not_registered'
+        )
+
+        configuration_problem, = find_configuration_problems()
+
+        self.assertEqual(configuration_problem.id, 'tom_alertstreams.W002')
+        self.assertEqual(configuration_problem.obj, GCN_CLASS_PATH)
+        self.assertIn("'gcn.circulars' to my_app.alert_handlers.not_registered", configuration_problem.msg)
+        self.assertFalse(configuration_problem.is_serious())
+
 
 class ReadstreamsCheckTest(TestCase):
     """``readstreams check`` prints the problems and ends with an error when one of them is an error."""

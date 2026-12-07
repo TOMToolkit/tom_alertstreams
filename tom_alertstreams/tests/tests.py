@@ -1,8 +1,7 @@
 # tests.py
 #
 # Tests for tom_alertstreams/alertstreams/alertstream.py: Pydantic OPTIONS validation,
-# the AlertStream constructor, dispatch of an alert to its handlers,
-# the stop request, run(), and the functions that read the ALERT_STREAMS setting.
+# the AlertStream constructor, dispatch of an alert to its handlers, and the stop request.
 # No test connects to a broker.
 from __future__ import annotations
 
@@ -12,16 +11,10 @@ from unittest.mock import Mock, call, patch
 
 from pydantic import BaseModel, ValidationError
 
-from django.core.exceptions import ImproperlyConfigured
-from django.test import SimpleTestCase, TestCase, override_settings, tag
+from django.test import SimpleTestCase, TestCase, tag
 
 from tom_alertstreams.alert_handlers import log_alert
-from tom_alertstreams.alertstreams.alertstream import (
-    AlertStream,
-    get_alert_stream_classes,
-    get_alert_streams,
-    get_default_alert_streams,
-)
+from tom_alertstreams.alertstreams.alertstream import AlertStream
 
 logger = logging.getLogger(__name__)
 
@@ -53,8 +46,8 @@ class TestDummyCanary(TestCase):
 # The stream class used by these tests
 #
 # Module-level (not nested in a TestCase) so that it is importable by dotted path:
-# ALERT_STREAMS NAME entries are resolved with django.utils.module_loading.import_string(),
-# exactly as in production.
+# the STREAM_CLASS_PATH of an ALERT_STREAMS entry is resolved with
+# django.utils.module_loading.import_string(), exactly as in production.
 # ---------------------------------------------------------------------------
 
 class FakeStreamConfig(BaseModel):
@@ -64,15 +57,15 @@ class FakeStreamConfig(BaseModel):
 
 
 class FakeAlertStream(AlertStream):
-    """Minimal concrete AlertStream for framework tests (no broker, no consume loop)."""
+    """Minimal concrete AlertStream for framework tests (no broker)."""
     configuration_class = FakeStreamConfig
     STREAM_NAME = 'fake'
 
     def listen(self) -> None:
-        pass  # the tests drive run()/handler processing directly
+        """Receive no alert. Return when a stop is requested."""
+        while not self.stop_requested:
+            self.wait_for_stop(timeout_seconds=1.0)
 
-
-FAKE_STREAM_NAME = 'tom_alertstreams.tests.tests.FakeAlertStream'
 
 # The options of FakeStreamConfig.
 FAKE_OPTIONS = {'API_KEY': 'not-a-real-key'}
@@ -253,7 +246,7 @@ class DispatchAlertTest(SimpleTestCase):
 # ---------------------------------------------------------------------------
 
 class StopRequestTest(SimpleTestCase):
-    """request_stop() and stop_requested."""
+    """request_stop(), stop_requested and wait_for_stop()."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -267,106 +260,9 @@ class StopRequestTest(SimpleTestCase):
 
         self.assertTrue(self.fake_alert_stream.stop_requested)
 
+    def test_wait_for_stop_returns_whether_a_stop_was_requested(self):
+        self.assertFalse(self.fake_alert_stream.wait_for_stop(timeout_seconds=0.0))
 
-# ---------------------------------------------------------------------------
-# get_alert_streams — instantiation from configuration dicts
-# ---------------------------------------------------------------------------
+        self.fake_alert_stream.request_stop()
 
-class GetAlertStreamsTest(SimpleTestCase):
-    """get_alert_streams() turns ALERT_STREAMS-style config dicts into instances."""
-
-    def test_inactive_streams_are_skipped(self):
-        """ACTIVE: False entries are skipped without being imported or validated."""
-        alert_streams = get_alert_streams([
-            {'NAME': FAKE_STREAM_NAME, 'ACTIVE': False, 'OPTIONS': {}},  # invalid OPTIONS, never touched
-        ])
-        self.assertEqual(alert_streams, [])
-
-    def test_bad_name_raises_improperly_configured(self):
-        """An unimportable NAME is a configuration error, not a silent skip."""
-        with self.assertRaises(ImproperlyConfigured) as raised:
-            get_alert_streams([{'NAME': 'no.such.module.NoSuchAlertStream', 'OPTIONS': {}}])
-        self.assertIn('no.such.module.NoSuchAlertStream', str(raised.exception))
-
-
-# ---------------------------------------------------------------------------
-# get_alert_stream_classes — class access without instantiation
-# ---------------------------------------------------------------------------
-
-class GetAlertStreamClassesTest(SimpleTestCase):
-    """get_alert_stream_classes() imports classes without instantiating them."""
-
-    # OPTIONS here are deliberately invalid (empty): if get_alert_stream_classes()
-    # instantiated streams, Pydantic would raise — returning the class proves it doesn't.
-    @override_settings(ALERT_STREAMS=[{'NAME': FAKE_STREAM_NAME, 'OPTIONS': {}}])
-    def test_returns_classes_without_instantiation(self):
-        alert_stream_classes = get_alert_stream_classes()
-        self.assertEqual(alert_stream_classes, [FakeAlertStream])
-
-    @override_settings(ALERT_STREAMS=[{'NAME': FAKE_STREAM_NAME, 'ACTIVE': False, 'OPTIONS': {}}])
-    def test_inactive_streams_are_skipped(self):
-        self.assertEqual(get_alert_stream_classes(), [])
-
-    @override_settings(ALERT_STREAMS=[{'NAME': 'no.such.module.NoSuchAlertStream', 'OPTIONS': {}}])
-    def test_unimportable_name_is_logged_and_skipped(self):
-        """One broken entry must not break the caller (e.g. the dashboard view)."""
-        with self.assertLogs(ALERTSTREAM_MODULE, level='WARNING'):
-            alert_stream_classes = get_alert_stream_classes()
-        self.assertEqual(alert_stream_classes, [])
-
-    def test_missing_setting_returns_empty_list(self):
-        """Without ALERT_STREAMS configured, there is nothing to list — not an error."""
-        self.assertEqual(get_alert_stream_classes(), [])
-
-
-# ---------------------------------------------------------------------------
-# get_default_alert_streams — the settings.ALERT_STREAMS entry point
-# ---------------------------------------------------------------------------
-
-class GetDefaultAlertStreamsTest(SimpleTestCase):
-    """get_default_alert_streams() reads settings.ALERT_STREAMS."""
-
-    def test_missing_setting_raises_improperly_configured(self):
-        """readstreams needs a clear error when ALERT_STREAMS was never configured."""
-        with self.assertRaises(ImproperlyConfigured):
-            get_default_alert_streams()
-
-
-# ---------------------------------------------------------------------------
-# AlertStream.run — the supervisor loop
-# ---------------------------------------------------------------------------
-
-class RunSupervisorTest(SimpleTestCase):
-    """run() catches listen() failures, logs, backs off, and restarts — forever.
-
-    The loop is infinite by design, so each test breaks out of it by making the
-    patched time.sleep raise KeyboardInterrupt — which run() deliberately does NOT
-    catch (only Exception is caught, so Ctrl-C still works in readstreams).
-    """
-
-    def test_listen_exception_is_caught_logged_and_retried(self):
-        """An exception escaping listen() is logged and listen() is restarted."""
-        fake_alert_stream = FakeAlertStream(topic_handlers={}, **FAKE_OPTIONS)
-        fake_alert_stream.listen = Mock(side_effect=RuntimeError('broker connection lost'))
-
-        # First backoff succeeds (so listen() runs a second time); second breaks the loop.
-        with patch(f'{ALERTSTREAM_MODULE}.time.sleep', side_effect=[None, KeyboardInterrupt]):
-            with self.assertLogs(ALERTSTREAM_MODULE, level='ERROR') as logged:
-                with self.assertRaises(KeyboardInterrupt):
-                    fake_alert_stream.run()
-
-        self.assertEqual(fake_alert_stream.listen.call_count, 2)  # restarted after the failure
-        self.assertIn('broker connection lost', '\n'.join(logged.output))
-
-    def test_listen_return_triggers_warning_and_restart(self):
-        """listen() returning (session ended) is a warning + restart, not a silent death."""
-        fake_alert_stream = FakeAlertStream(topic_handlers={}, **FAKE_OPTIONS)
-        fake_alert_stream.listen = Mock(return_value=None)
-
-        with patch(f'{ALERTSTREAM_MODULE}.time.sleep', side_effect=KeyboardInterrupt):
-            with self.assertLogs(ALERTSTREAM_MODULE, level='WARNING') as logged:
-                with self.assertRaises(KeyboardInterrupt):
-                    fake_alert_stream.run()
-
-        self.assertEqual(fake_alert_stream.listen.call_count, 1)
-        self.assertIn('listen() returned', '\n'.join(logged.output))
+        self.assertTrue(self.fake_alert_stream.wait_for_stop(timeout_seconds=0.0))

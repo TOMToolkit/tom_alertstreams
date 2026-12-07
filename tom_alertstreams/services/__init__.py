@@ -1,6 +1,7 @@
 """The operations of tom_alertstreams that a management command or another app calls:
 
 - ``alert_stream_states`` -- creates the AlertStreamState record of each ALERT_STREAMS entry.
+- ``alert_stream_threads`` -- starts and stops the thread in which each stream listens.
 - ``configuration_checks`` -- finds the problems in ALERT_STREAMS and in the AlertStreamState records.
 
 Import a module by its name, for example

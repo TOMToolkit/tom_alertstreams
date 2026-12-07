@@ -17,7 +17,8 @@ from django.conf import settings
 from django.core import checks
 from django.utils.module_loading import import_string
 
-from tom_alertstreams.models import AlertStreamState
+from tom_alertstreams.alert_handler_registry import registered_alert_handlers
+from tom_alertstreams.models import AlertStreamState, TopicHandlerMapping
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +38,7 @@ def find_configuration_problems() -> list[checks.CheckMessage]:
     - ``tom_alertstreams.E005``: the configuration class of the stream class does not accept
       the value of an option.
     - ``tom_alertstreams.W001``: an active stream has no topic-handler mapping.
+    - ``tom_alertstreams.W002``: the handler of a topic-handler mapping is not registered.
     """
     alert_streams_entries = getattr(settings, 'ALERT_STREAMS', None)
     if alert_streams_entries is None:
@@ -146,6 +148,22 @@ def find_configuration_problems() -> list[checks.CheckMessage]:
             hint='Assign a topic to a handler for this stream in the Django admin.',
             obj=alert_stream_state.stream_class_path,
             id='tom_alertstreams.W001',
+        ))
+
+    # W002: a topic-handler mapping, of a stream of these settings, whose handler is not registered.
+    # readstreams does not use such a mapping.
+    mappings_with_unregistered_handler = TopicHandlerMapping.objects.filter(
+        stream_state__stream_class_path__in=stream_class_paths,
+    ).exclude(
+        handler__in=registered_alert_handlers.keys(),
+    ).select_related('stream_state')
+    for topic_handler_mapping in mappings_with_unregistered_handler:
+        configuration_problems.append(checks.Warning(
+            f'The mapping of topic {topic_handler_mapping.topic!r} to {topic_handler_mapping.handler} is not used: '
+            f'that handler is not registered.',
+            hint='Register the handler with @alerthandler, or delete the mapping in the Django admin.',
+            obj=topic_handler_mapping.stream_state.stream_class_path,
+            id='tom_alertstreams.W002',
         ))
 
     return configuration_problems

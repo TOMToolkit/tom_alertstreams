@@ -1,28 +1,21 @@
-"""The AlertStream base class and the functions that read ALERT_STREAMS.
+"""The AlertStream base class.
 
 tom_alertstreams listens to streams and dispatches alerts to handlers.
 
-* ``AlertStream`` — the abstract base class each stream implements (``listen()``).
-  The base class supplies ``dispatch_alert()``, which passes one alert to the handlers of
-  its topic.
-* ``get_alert_streams()`` / ``get_default_alert_streams()`` / ``get_alert_stream_classes()``
-  — functions that turn the ``ALERT_STREAMS`` setting into stream instances (or classes)
-  for the ``readstreams`` management command and any other consumer.
+``AlertStream`` is the abstract base class each stream implements (``listen()``).
+The base class supplies ``dispatch_alert()``, which passes one alert to the handlers of
+its topic.
 """
 from __future__ import annotations
 
 import abc
 import logging
 import threading
-import time
 from typing import Any, ClassVar
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 
-from django.conf import settings
-from django.core.exceptions import ImproperlyConfigured
 from django.db import close_old_connections
-from django.utils.module_loading import import_string
 
 from tom_alertstreams.alert_handler_registry import AlertHandler, get_alert_handler_path
 
@@ -88,6 +81,8 @@ class AlertStream(abc.ABC):
     * self.stop_requested — True when the stream has been asked to stop. Receive with a
       timeout of about one second and check it after each receive. When it is True, close
       the client and return.
+    * self.wait_for_stop(timeout_seconds) — waits, and returns early when the stream is asked
+      to stop. Call it in place of time.sleep().
     * self.dispatch_alert(topic, raw_alert) — passes one alert to the handlers of its topic.
       Pass anything else the broker delivers with an alert as a keyword argument (e.g.
       metadata=metadata).
@@ -204,6 +199,17 @@ class AlertStream(abc.ABC):
         """True after request_stop() has been called. listen() then closes its client and returns."""
         return self._stop_event.is_set()
 
+    def wait_for_stop(self, timeout_seconds: float) -> bool:
+        """Wait until a stop is requested, for at most the given time.
+
+        Args:
+            timeout_seconds: The longest time to wait.
+
+        Returns:
+            True when a stop has been requested, False when the time passed first.
+        """
+        return self._stop_event.wait(timeout_seconds)
+
     def dispatch_alert(self, topic: str, raw_alert: Any, **kwargs: Any) -> None:
         """Pass one alert to each handler of its topic. listen() calls this for every alert.
 
@@ -249,7 +255,7 @@ class AlertStream(abc.ABC):
 
         close_old_connections()  # django.db.close_old_connections()
 
-    # ----- methods that readstreams calls to run and stop this stream -----
+    # ----- what readstreams calls to stop this stream -----
 
     def request_stop(self) -> None:
         """Ask this stream to stop listening. This can be called from any thread.
@@ -258,127 +264,3 @@ class AlertStream(abc.ABC):
         ``stop_requested``, closes its client and returns.
         """
         self._stop_event.set()
-
-    def run(self) -> None:
-        """Wrapper for listen(), restarting it forever so a stream can't die silently.
-
-        This wrapper logs any failure and restarts listen() after RESTART_DELAY_SECONDS.
-
-        readstreams calls run(), not listen() directly, in one thread per stream.
-        Because each listen() runs in a bare Thread with no restart, an exception that
-        escapes listen() would otherwise kill that one stream permanently — and
-        silently — while the other streams keep running.
-        """
-        while True:
-            try:
-                self.listen()  # not intended to return
-                # if listen() does return, somehow the session ended (e.g. the consumer was closed).
-                # So, log warning and restart it.
-                logger.warning(
-                    f'{self.STREAM_NAME}: listen() returned; restarting in {self.RESTART_DELAY_SECONDS}s.'
-                )
-            except Exception as exc:
-                logger.exception(
-                    f'{self.STREAM_NAME}: listen() failed ({exc.__class__.__name__}: {exc}); '
-                    f'restarting in {self.RESTART_DELAY_SECONDS}s.'
-                )
-            time.sleep(self.RESTART_DELAY_SECONDS)
-
-
-# ---------------------------------------------------------------------------
-# Module-level helper functions
-# ---------------------------------------------------------------------------
-
-def get_alert_stream_classes() -> list[type[AlertStream]]:
-    """Return the imported class for each configured alert stream.
-
-    Imports each active stream class from settings.ALERT_STREAMS by its dotted
-    NAME path. Does NOT instantiate the classes — this is the lightweight
-    alternative to get_alert_streams() for when you only need access to class
-    attributes (e.g. STREAM_NAME).
-
-    Streams that are inactive (ACTIVE=False) are skipped. Streams that fail to
-    import are logged and skipped so a single misconfigured entry doesn't break
-    the caller.
-    """
-    classes: list[type[AlertStream]] = []
-    for stream_config in getattr(settings, 'ALERT_STREAMS', []):
-        if not stream_config.get('ACTIVE', True):
-            continue
-        try:
-            classes.append(import_string(stream_config['NAME']))
-        except (ImportError, AttributeError, KeyError) as exc:
-            logger.warning(
-                f'get_alert_stream_classes: could not import {stream_config.get("NAME")}: {exc}'
-            )
-    return classes
-
-
-def get_default_alert_streams() -> list[AlertStream]:
-    """Return the AlertStream instances configured in settings.ALERT_STREAMS.
-
-    `get_alert_streams()` is the general function. Here, we call that function
-    and pass in the configuration dictionary from settings.ALERT_STREAMS.
-
-    Raises:
-        ImproperlyConfigured: if ALERT_STREAMS is not defined in settings, or if
-            any stream's configuration is invalid.
-    """
-    try:
-        return get_alert_streams(settings.ALERT_STREAMS)
-    except AttributeError as err:
-        raise ImproperlyConfigured(
-            f'ALERT_STREAMS is not configured in settings.py: {err}'
-        ) from err
-
-
-def get_alert_streams(alert_stream_configs: list) -> list[AlertStream]:
-    """Instantiate and return AlertStream objects from a list of config dicts.
-
-    Use this function if your alert streams are configured somewhere other
-    than settings.ALERT_STREAMS.
-
-    Each config dict must have:
-        NAME (str): dotted-path to an AlertStream subclass
-        OPTIONS (dict): keyword arguments passed to the subclass constructor
-        ACTIVE (bool, optional): if False, skip this stream (defaults to True)
-
-    Args:
-        alert_stream_configs: List of configuration dictionaries from ALERT_STREAMS.
-
-    Returns:
-        A list of instantiated AlertStream subclass objects for active streams.
-
-    Raises:
-        ImproperlyConfigured: if a NAME cannot be imported, or if Pydantic
-            validation of OPTIONS fails for any stream.
-    """
-    alert_streams = []
-    for alert_stream_config in alert_stream_configs:
-        if not alert_stream_config.get('ACTIVE', True):
-            logger.debug(
-                f'get_alert_streams: skipping inactive stream: {alert_stream_config["NAME"]}'
-            )
-            continue
-
-        # Dynamically import the AlertStream subclass by dotted-path name.
-        try:
-            klass = import_string(alert_stream_config['NAME'])
-        except ImportError as err:
-            raise ImproperlyConfigured(
-                f'Could not import AlertStream class "{alert_stream_config["NAME"]}". '
-                f'Check the NAME key in your ALERT_STREAMS setting. Error: {err}'
-            ) from err
-
-        # Pydantic validates required fields in OPTIONS and raises ValidationError
-        # with field-level detail if anything is missing or mistyped.
-        try:
-            alert_stream: AlertStream = klass(**alert_stream_config.get('OPTIONS', {}))
-        except ValidationError as err:
-            raise ImproperlyConfigured(
-                f'Configuration for {alert_stream_config["NAME"]} is invalid:\n{err}'
-            ) from err
-
-        alert_streams.append(alert_stream)
-
-    return alert_streams
