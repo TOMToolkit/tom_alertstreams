@@ -59,6 +59,14 @@ class HopskotchTestCase(SimpleTestCase):
 
 class HopskotchConfigTest(HopskotchTestCase):
 
+    def test_empty_username_is_refused_with_the_option_name(self) -> None:
+        options_with_empty_username = {**HOPSKOTCH_OPTIONS, 'USERNAME': ''}
+
+        with self.assertRaises(ValidationError) as raised:
+            HopskotchAlertStream(topic_handlers={}, **options_with_empty_username)
+
+        self.assertIn('USERNAME', str(raised.exception))
+
     def test_start_position_other_than_latest_or_earliest_is_refused(self) -> None:
         with self.assertRaises(ValidationError) as raised:
             HopskotchAlertStream(topic_handlers={}, **HOPSKOTCH_OPTIONS, START_POSITION='earliest')

@@ -14,7 +14,7 @@ from typing import ClassVar, Literal
 from hop import Stream
 from hop.auth import Auth
 from hop.io import Consumer, StartPosition, list_topics
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from tom_alertstreams.alert_handler_registry import AlertHandler
 from tom_alertstreams.alertstreams.alertstream import AlertStream
@@ -36,8 +36,9 @@ class HopskotchConfig(BaseModel):
     """
     URL: str
     GROUP_ID: str
-    USERNAME: str
-    PASSWORD: str
+    # min_length=1 ensures that these two options have a non-trivial value: not an empty string.
+    USERNAME: str = Field(min_length=1)
+    PASSWORD: str = Field(min_length=1)
     START_POSITION: Literal['LATEST', 'EARLIEST'] = 'LATEST'
 
 

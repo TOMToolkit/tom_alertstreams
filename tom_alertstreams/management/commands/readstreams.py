@@ -2,9 +2,10 @@ import logging
 from threading import Thread
 
 from django.core.exceptions import ImproperlyConfigured
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError, CommandParser
 
 from tom_alertstreams.alertstreams.alertstream import get_default_alert_streams
+from tom_alertstreams.configuration_checks import find_configuration_problems
 
 
 logger = logging.getLogger(__name__)
@@ -15,7 +16,37 @@ logger.setLevel(logging.INFO)
 class Command(BaseCommand):
     help = 'Consume alerts from the alert streams configured in the settings.py ALERT_STREAMS'
 
+    # With this attribute, Django prints a notice before handle() when a migration has not been
+    # applied (as runserver does). This command reads the tables of tom_alertstreams/models.py.
+    requires_migrations_checks = True
+
+    def add_arguments(self, parser: CommandParser) -> None:
+        """Add the sub-commands. With no sub-command, readstreams listens to the streams."""
+        subcommand_parsers = parser.add_subparsers(dest='subcommand')
+        subcommand_parsers.add_parser(
+            'check', help='Print the problems in the alert stream configuration, then exit.'
+        )
+
+    def print_configuration_problems(self) -> None:
+        """Print each problem that the configuration checks find.
+
+        Raises:
+            CommandError: If a problem is an error. Django then ends the command with exit status 1.
+        """
+        configuration_problems = find_configuration_problems()
+        for configuration_problem in configuration_problems:
+            self.stdout.write(str(configuration_problem))
+        if not configuration_problems:
+            self.stdout.write('The alert stream configuration has no problems.')
+
+        if any(configuration_problem.is_serious() for configuration_problem in configuration_problems):
+            raise CommandError('The alert stream configuration has errors.')
+
     def handle(self, *args, **options):
+        if options['subcommand'] == 'check':
+            self.print_configuration_problems()
+            return
+
         logger.debug(f'readstreams.Command.handle() args: {args}')
         logger.debug(f'readstreams.Command.handle() options: {options}')
 
