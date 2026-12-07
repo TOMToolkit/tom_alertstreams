@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from confluent_kafka import KafkaError, KafkaException
 from gcn_kafka import Consumer
 from pydantic import BaseModel, Field
 
@@ -61,9 +62,26 @@ class GCNKafkaAlertStream(AlertStream):
     config: GCNConfig  # specify type of this base class property in this subclass
 
     def listen(self) -> None:
-        """Connect to GCN once and receive alerts until a stop is requested."""
+        """Connect to GCN once and receive alerts until a stop is requested.
+
+        Raises:
+            confluent_kafka.KafkaException: If the consumer cannot authenticate (GCN does not accept
+                the client ID and the client secret).
+        """
+        def raise_authentication_error(kafka_error: KafkaError) -> None:
+            """Raise the error when it is an authentication error.
+
+            The consumer calls this function, inside consume(), for each error that is not about
+            one message. When GCN does not accept the credentials, consume() returns no message
+            and raises nothing, so without this function the stream would wait with no sign of
+            the error. The consumer deals with its other errors itself: for example, it tries the
+            next address of a broker when one cannot be reached.
+            """
+            if kafka_error.code() == KafkaError._AUTHENTICATION:
+                raise KafkaException(kafka_error)
+
         gcn_consumer = Consumer(
-            config=self.config.KAFKA_CONFIG,
+            config={**self.config.KAFKA_CONFIG, 'error_cb': raise_authentication_error},
             client_id=self.config.GCN_KAFKA_CLIENT_ID,
             client_secret=self.config.GCN_KAFKA_CLIENT_SECRET,
             domain=self.config.DOMAIN,

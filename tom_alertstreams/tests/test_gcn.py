@@ -6,8 +6,9 @@ gcn-kafka client library to be installed (the ``gcn`` extra), because the module
 from __future__ import annotations
 
 import logging
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
+from confluent_kafka import KafkaError, KafkaException
 from pydantic import ValidationError
 
 from django.test import SimpleTestCase
@@ -77,7 +78,7 @@ class GCNKafkaAlertStreamListenTest(SimpleTestCase):
         self.alert_stream.listen()
 
         self.consumer_class_mock.assert_called_once_with(
-            config={'group.id': 'group-id-for-tests'},
+            config={'group.id': 'group-id-for-tests', 'error_cb': ANY},  # KAFKA_CONFIG and listen()'s callback
             client_id='not-a-real-client-id',
             client_secret='not-a-real-client-secret',
             domain='gcn.nasa.gov',
@@ -108,6 +109,19 @@ class GCNKafkaAlertStreamListenTest(SimpleTestCase):
 
         self.assertIn('UNKNOWN_TOPIC_OR_PART', captured_logs.records[0].getMessage())
         self.dispatch_alert_mock.assert_not_called()
+
+    def test_authentication_error_of_the_consumer_is_raised_and_another_error_is_not(self) -> None:
+        self.make_consume_return_once([])
+        self.alert_stream.listen()
+        # The function that listen() gave to the consumer. The consumer calls it inside consume().
+        error_callback = self.consumer_class_mock.call_args.kwargs['config']['error_cb']
+
+        with self.assertRaises(KafkaException) as raised:
+            error_callback(KafkaError(KafkaError._AUTHENTICATION, 'Failed to acquire SASL OAUTHBEARER token'))
+        self.assertIn('Failed to acquire SASL OAUTHBEARER token', str(raised.exception))
+
+        # An address of a broker cannot be reached. The consumer tries the next one; nothing is raised.
+        error_callback(KafkaError(KafkaError._TRANSPORT, 'Failed to connect to broker'))
 
     def test_consumer_is_closed_when_a_stop_is_requested(self) -> None:
         self.make_consume_return_once([])
