@@ -5,7 +5,7 @@ from django.core.exceptions import ImproperlyConfigured
 from django.core.management.base import BaseCommand, CommandError, CommandParser
 
 from tom_alertstreams.alertstreams.alertstream import get_default_alert_streams
-from tom_alertstreams.configuration_checks import find_configuration_problems
+from tom_alertstreams.services.configuration_checks import find_configuration_problems
 
 
 logger = logging.getLogger(__name__)

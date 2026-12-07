@@ -1,0 +1,9 @@
+"""The operations of tom_alertstreams that a management command or another app calls:
+
+- ``alert_stream_states`` -- creates the AlertStreamState record of each ALERT_STREAMS entry.
+- ``configuration_checks`` -- finds the problems in ALERT_STREAMS and in the AlertStreamState records.
+
+Import a module by its name, for example
+``from tom_alertstreams.services.configuration_checks import find_configuration_problems``.
+(This ``__init__`` imports none of the modules).
+"""

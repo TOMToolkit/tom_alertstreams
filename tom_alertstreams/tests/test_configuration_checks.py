@@ -1,4 +1,4 @@
-"""Tests for tom_alertstreams/configuration_checks.py and the ``readstreams check`` sub-command."""
+"""Tests for tom_alertstreams/services/configuration_checks.py and the ``readstreams check`` sub-command."""
 from __future__ import annotations
 
 import io
@@ -9,8 +9,8 @@ from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.test import TestCase, override_settings
 
-from tom_alertstreams.configuration_checks import find_configuration_problems
 from tom_alertstreams.models import AlertStreamState, TopicHandlerMapping
+from tom_alertstreams.services.configuration_checks import find_configuration_problems
 
 logger = logging.getLogger(__name__)
 
