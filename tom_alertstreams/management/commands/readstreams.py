@@ -16,6 +16,7 @@ from tom_alertstreams.services.alert_stream_threads import (
     stop_alert_stream_threads,
     write_reported_statuses,
 )
+from tom_alertstreams.services.available_topics import write_available_topics
 from tom_alertstreams.services.configuration_checks import find_configuration_problems
 
 
@@ -124,6 +125,7 @@ class Command(BaseCommand):
         # 2. No sub-command: listen to the streams until Ctrl-C or SIGTERM.
         self.print_configuration_problems()
         create_missing_alert_stream_states()
+        write_available_topics()  # for the suggestions of the Django admin; one request to each broker
 
         # SIGTERM (sent by ``kill``, ``docker stop`` and systemd) is handled as Ctrl-C is:
         # with this handler, Python raises KeyboardInterrupt in this thread.

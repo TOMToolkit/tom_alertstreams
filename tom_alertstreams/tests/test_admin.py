@@ -166,6 +166,29 @@ class TopicHandlerMappingInlineTest(TestCase):
             handler_field.choices,
         )
 
+    def test_topic_field_offers_the_topics_that_readstreams_fetched(self) -> None:
+        self.gcn_stream_state.available_topics = ['gcn.circulars', 'gcn.heartbeat']
+        self.gcn_stream_state.available_topics_time = datetime.datetime(
+            2026, 12, 7, 10, 0, tzinfo=datetime.timezone.utc
+        )
+        self.gcn_stream_state.save()
+
+        response = self.client.get(self.stream_page_url)
+
+        # The page has one datalist with the topics, and the topic field of a mapping names it.
+        self.assertContains(
+            response,
+            '2 (fetched 2026-12-07 10:00 UTC). Type in the topic field of a mapping to choose one.'
+            '<datalist id="available-topics-of-broker">'
+            '<option value="gcn.circulars"><option value="gcn.heartbeat"></datalist>',
+        )
+        self.assertContains(response, 'list="available-topics-of-broker"')
+
+    def test_stream_page_says_when_readstreams_has_not_fetched_the_topics(self) -> None:
+        response = self.client.get(self.stream_page_url)
+
+        self.assertContains(response, 'none: readstreams has not fetched them')
+
     def test_new_mapping_is_saved(self) -> None:
         post_data = self.get_post_data_of_stream_page()
         post_data['topic_handler_mappings-1-topic'] = 'gcn.circulars'  # the empty row; its handler is log_alert

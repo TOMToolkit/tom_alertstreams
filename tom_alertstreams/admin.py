@@ -13,6 +13,8 @@ from typing import Any
 from django import forms
 from django.contrib import admin, messages
 from django.http import HttpRequest, HttpResponse
+from django.utils import timezone
+from django.utils.html import format_html, format_html_join
 from django.utils.text import Truncator
 
 from tom_alertstreams.alert_handler_registry import get_alert_handler_path, registered_alert_handlers
@@ -22,6 +24,10 @@ from tom_alertstreams.services.alert_stream_states import get_stream_class_paths
 
 logger = logging.getLogger(__name__)
 
+# The id of the HTML datalist with the topics of the stream's broker. The topic field of each
+# mapping names this id, and AlertStreamStateAdmin.available_topics_of_broker() writes the datalist.
+AVAILABLE_TOPICS_DATALIST_ID = 'available-topics-of-broker'
+
 
 class TopicHandlerMappingForm(forms.ModelForm):
     """The form of one topic-handler mapping. Its handler is chosen from the registered alert handlers."""
@@ -30,6 +36,8 @@ class TopicHandlerMappingForm(forms.ModelForm):
     class Meta:
         model = TopicHandlerMapping
         fields = ['topic', 'handler']
+        # A text box: a browser offers the names of the datalist, and any other text can be typed.
+        widgets = {'topic': forms.TextInput(attrs={'list': AVAILABLE_TOPICS_DATALIST_ID, 'class': 'vTextField'})}
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -65,9 +73,15 @@ class AlertStreamStateAdmin(admin.ModelAdmin):
     ]
     list_editable = ['active']
     ordering = ['stream_class_path']
-    fields = ['stream_class_path', 'active', 'status', 'reported_status_time', 'last_error', 'last_error_time']
+    fields = [
+        'stream_class_path', 'active', 'status', 'reported_status_time', 'last_error', 'last_error_time',
+        'available_topics_of_broker',
+    ]
     # Only ``active`` can be changed. readstreams writes the others.
-    readonly_fields = ['stream_class_path', 'status', 'reported_status_time', 'last_error', 'last_error_time']
+    readonly_fields = [
+        'stream_class_path', 'status', 'reported_status_time', 'last_error', 'last_error_time',
+        'available_topics_of_broker',
+    ]
     inlines = [TopicHandlerMappingInline]
 
     # ----- columns of the list -----
@@ -90,6 +104,26 @@ class AlertStreamStateAdmin(admin.ModelAdmin):
     @admin.display(description='In ALERT_STREAMS', boolean=True)
     def in_alert_streams(self, alert_stream_state: AlertStreamState) -> bool:
         return alert_stream_state.stream_class_path in get_stream_class_paths()
+
+    # ----- the suggestions for the topic of a mapping -----
+
+    @admin.display(description='Topics of the broker')
+    def available_topics_of_broker(self, alert_stream_state: AlertStreamState) -> str:
+        """Return how many topics readstreams found, with the HTML datalist of their names.
+
+        The topic field of each mapping on the page offers the names of this datalist.
+        """
+        if alert_stream_state.available_topics_time is None:
+            return 'none: readstreams has not fetched them'
+
+        fetch_time = timezone.localtime(alert_stream_state.available_topics_time)
+        return format_html(
+            '{} (fetched {}). Type in the topic field of a mapping to choose one.<datalist id="{}">{}</datalist>',
+            len(alert_stream_state.available_topics),
+            f'{fetch_time:%Y-%m-%d %H:%M %Z}',
+            AVAILABLE_TOPICS_DATALIST_ID,
+            format_html_join('', '<option value="{}">', ((topic,) for topic in alert_stream_state.available_topics)),
+        )
 
     # ----- what a user can add and delete -----
 

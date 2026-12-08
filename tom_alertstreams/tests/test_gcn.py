@@ -85,6 +85,16 @@ class GCNKafkaAlertStreamListenTest(SimpleTestCase):
         )
         self.gcn_consumer_mock.subscribe.assert_called_once_with(['gcn.heartbeat'])
 
+    def test_available_topics_are_the_sorted_topic_names_of_the_cluster_metadata(self) -> None:
+        # Consumer.list_topics() returns the metadata of the cluster, whose ``topics`` is a dict by name.
+        self.gcn_consumer_mock.list_topics.return_value.topics = {'gcn.heartbeat': Mock(), 'gcn.circulars': Mock()}
+
+        available_topics = self.alert_stream.get_available_topics()
+
+        self.assertEqual(available_topics, ['gcn.circulars', 'gcn.heartbeat'])
+        self.gcn_consumer_mock.list_topics.assert_called_once_with(timeout=10.0)  # TOPIC_LIST_TIMEOUT_SECONDS
+        self.gcn_consumer_mock.close.assert_called_once_with()
+
     def test_alert_bytes_are_dispatched_with_the_topic_and_the_message(self) -> None:
         message = Mock()
         message.error.return_value = None

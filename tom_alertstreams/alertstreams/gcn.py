@@ -61,6 +61,21 @@ class GCNKafkaAlertStream(AlertStream):
     DEFAULT_TOPICS = ('gcn.heartbeat',)
     config: GCNConfig  # specify type of this base class property in this subclass
 
+    def get_available_topics(self) -> list[str]:
+        """Ask GCN for the names of its topics."""
+        gcn_consumer = Consumer(
+            config=self.config.KAFKA_CONFIG,
+            client_id=self.config.GCN_KAFKA_CLIENT_ID,
+            client_secret=self.config.GCN_KAFKA_CLIENT_SECRET,
+            domain=self.config.DOMAIN,
+        )
+        try:
+            # list_topics() returns the metadata of the cluster. Its ``topics`` is a dict by topic name.
+            cluster_metadata = gcn_consumer.list_topics(timeout=self.TOPIC_LIST_TIMEOUT_SECONDS)
+        finally:
+            gcn_consumer.close()
+        return sorted(cluster_metadata.topics)
+
     def listen(self) -> None:
         """Connect to GCN once and receive alerts until a stop is requested.
 

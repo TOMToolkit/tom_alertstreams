@@ -143,6 +143,10 @@ class AlertStreamDefaultMethodsTest(SimpleTestCase):
         self.assertEqual(self.fake_alert_stream.get_handlers_for_topic('fake.topic'), [log_alert])
         self.assertEqual(self.fake_alert_stream.get_handlers_for_topic('fake.topic.other'), [])
 
+    def test_stream_class_that_does_not_override_get_available_topics_raises_not_implemented_error(self):
+        with self.assertRaises(NotImplementedError):
+            self.fake_alert_stream.get_available_topics()
+
 
 # ---------------------------------------------------------------------------
 # AlertStream.dispatch_alert — one alert to the handlers of its topic

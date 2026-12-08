@@ -82,7 +82,7 @@ class HopskotchAlertStream(AlertStream):
     def get_available_topics(self) -> list[str]:
         """Ask the broker for the names of the topics that the credential can read."""
         hop_auth = Auth(self.config.USERNAME, self.config.PASSWORD)
-        topics_on_broker = list_topics(self.config.URL, hop_auth)
+        topics_on_broker = list_topics(self.config.URL, hop_auth, timeout=self.TOPIC_LIST_TIMEOUT_SECONDS)
         # Leave out Kafka's own topics, such as __consumer_offsets.
         return [topic for topic in topics_on_broker if not (topic.startswith('__') and '.' not in topic)]
 

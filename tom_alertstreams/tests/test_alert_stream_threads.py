@@ -342,6 +342,13 @@ class ReadstreamsListenTest(TestCase):
 
         self.assertTrue(AlertStreamState.objects.filter(stream_class_path=FAKE_CLASS_PATH).exists())
 
+    @override_settings(ALERT_STREAMS=[FAKE_ENTRY])
+    def test_topics_of_the_brokers_are_fetched_once_when_the_command_starts(self) -> None:
+        with patch(f'{READSTREAMS_MODULE}.write_available_topics') as write_available_topics_mock:
+            call_command('readstreams', stdout=self.printed_text)
+
+        write_available_topics_mock.assert_called_once_with()
+
     @override_settings(ALERT_STREAMS=[FAKE_ENTRY, FAKE_ENTRY])
     def test_configuration_error_ends_the_command_before_it_listens(self) -> None:
         with self.assertRaises(CommandError):

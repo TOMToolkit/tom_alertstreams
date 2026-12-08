@@ -56,6 +56,14 @@ class AlertStreamState(models.Model):
     )
     last_error = models.TextField(blank=True, default='', help_text='The last exception that listen() raised.')
     last_error_time = models.DateTimeField(null=True, blank=True, help_text='When listen() raised it.')
+    available_topics = models.JSONField(
+        default=list,
+        blank=True,
+        help_text='The names of the topics of the broker. The admin offers them for the topic of a mapping.',
+    )
+    available_topics_time = models.DateTimeField(
+        null=True, blank=True, help_text='When readstreams asked the broker for its topics.'
+    )
 
     def __str__(self) -> str:
         return self.stream_class_path

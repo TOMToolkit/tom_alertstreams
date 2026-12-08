@@ -74,6 +74,9 @@ class AlertStream(abc.ABC):
        a broker whose topics can be given as patterns that match several topics. The defaults
        in this class use each key of topic_handlers as the exact name of one topic.
 
+    5. Optionally, get_available_topics(), for a broker that can list its topics. The Django
+       admin offers the list as suggestions for the topic of a topic-handler mapping.
+
     What you call from listen():
 
     * self.config — the validated options, an instance of configuration_class.
@@ -109,6 +112,9 @@ class AlertStream(abc.ABC):
     # in your subclass, optionally specify the topics that are mapped to the log_alert handler
     # when the stream's AlertStreamState record is created
     DEFAULT_TOPICS: ClassVar[tuple[str, ...]] = ()
+
+    # get_available_topics() waits this long, at most, for the answer of the broker
+    TOPIC_LIST_TIMEOUT_SECONDS: ClassVar[float] = 10.0
 
     def __init__(self, *, topic_handlers: dict[str, list[AlertHandler]], **kwargs: Any) -> None:
         """Validate the options and keep the topic handlers. No network request is made here.
@@ -191,6 +197,21 @@ class AlertStream(abc.ABC):
             The topic names.
         """
         return list(self.alert_handlers)
+
+    def get_available_topics(self) -> list[str]:
+        """Ask the broker for the names of its topics.
+
+        Override this in a stream class whose broker can list its topics. Wait for the answer
+        no longer than ``TOPIC_LIST_TIMEOUT_SECONDS``.
+
+        Returns:
+            The topic names.
+
+        Raises:
+            NotImplementedError: In this base class. The Django admin then has no suggestions
+                for the topic of a mapping of this stream.
+        """
+        raise NotImplementedError(f'{type(self).__qualname__} does not list the topics of its broker.')
 
     # ----- what this base class supplies to listen() -----
 

@@ -115,6 +115,16 @@ class HopskotchTopicPatternTest(HopskotchTestCase):
 
         self.assertEqual(alert_stream.get_handlers_for_topic('sys.heartbeat'), [])
 
+    def test_available_topics_are_requested_with_a_time_limit_and_are_without_kafkas_own_topics(self) -> None:
+        alert_stream = HopskotchAlertStream(topic_handlers={}, **HOPSKOTCH_OPTIONS)
+
+        available_topics = alert_stream.get_available_topics()
+
+        self.assertEqual(available_topics, [topic for topic in TOPICS_ON_BROKER if topic != '__consumer_offsets'])
+        self.list_topics_mock.assert_called_once_with(
+            'kafka://kafka.scimma.org/', self.auth_class_mock.return_value, timeout=10.0  # TOPIC_LIST_TIMEOUT_SECONDS
+        )
+
     def test_without_a_pattern_the_broker_is_not_asked_for_its_topics(self) -> None:
         alert_stream = HopskotchAlertStream(topic_handlers={'sys.heartbeat': [log_alert]}, **HOPSKOTCH_OPTIONS)
 
