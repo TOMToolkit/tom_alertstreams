@@ -16,8 +16,8 @@ from tom_alertstreams.services.alert_stream_threads import (
     stop_alert_stream_threads,
     write_reported_statuses,
 )
-from tom_alertstreams.services.available_topics import write_available_topics
 from tom_alertstreams.services.configuration_checks import find_configuration_problems
+from tom_alertstreams.services.kafka import write_available_topics
 
 
 logger = logging.getLogger(__name__)

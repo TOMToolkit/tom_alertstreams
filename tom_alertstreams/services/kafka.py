@@ -1,4 +1,9 @@
-"""The list of the topics of each stream's broker, which the Django admin offers as suggestions."""
+"""The requests that ``readstreams`` makes to the Kafka broker of a stream.
+
+write_available_topics() asks each broker for its topics, which the Django admin offers as
+suggestions. It asks with get_available_topics() of the stream class, so it also writes the topics
+of a stream class that reads from a service other than Kafka (Google Pub/Sub, for example).
+"""
 from __future__ import annotations
 
 import logging

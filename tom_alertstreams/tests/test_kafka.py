@@ -1,4 +1,4 @@
-"""Tests for tom_alertstreams/services/available_topics.py.
+"""Tests for tom_alertstreams/services/kafka.py.
 
 The GCN stream class is the one that lists topics in these tests. ``gcn_kafka.Consumer`` is replaced
 by a mock, so no test connects to GCN.
@@ -13,12 +13,12 @@ from confluent_kafka import KafkaError, KafkaException
 from django.test import TestCase, override_settings
 
 from tom_alertstreams.models import AlertStreamState
-from tom_alertstreams.services.available_topics import write_available_topics
+from tom_alertstreams.services.kafka import write_available_topics
 from tom_alertstreams.tests.tests import FAKE_OPTIONS
 
 logger = logging.getLogger(__name__)
 
-AVAILABLE_TOPICS_MODULE = 'tom_alertstreams.services.available_topics'  # the name of its logger
+KAFKA_MODULE = 'tom_alertstreams.services.kafka'  # the tested module; its logger has this name
 GCN_MODULE = 'tom_alertstreams.alertstreams.gcn'  # the first part of the patch target for Consumer
 
 GCN_CLASS_PATH = 'tom_alertstreams.alertstreams.gcn.GCNKafkaAlertStream'
@@ -67,7 +67,7 @@ class WriteAvailableTopicsTest(TestCase):
             KafkaError(KafkaError._TRANSPORT, 'Failed to get metadata: Local: Broker transport failure')
         )
 
-        with self.assertLogs(AVAILABLE_TOPICS_MODULE, level='WARNING') as captured_logs:
+        with self.assertLogs(KAFKA_MODULE, level='WARNING') as captured_logs:
             write_available_topics()
 
         self.assertIn('GCNKafkaAlertStream: the topics of the broker could not be fetched', captured_logs.output[0])
