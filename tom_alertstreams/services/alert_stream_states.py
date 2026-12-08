@@ -1,4 +1,4 @@
-"""Creation of the AlertStreamState records (tom_alertstreams/models.py) from the ALERT_STREAMS setting."""
+"""The relation of the AlertStreamState records (tom_alertstreams/models.py) to the ALERT_STREAMS setting."""
 from __future__ import annotations
 
 import logging
@@ -12,6 +12,11 @@ from tom_alertstreams.alert_handlers import log_alert
 from tom_alertstreams.models import AlertStreamState, TopicHandlerMapping
 
 logger = logging.getLogger(__name__)
+
+
+def get_stream_class_paths() -> list[str]:
+    """Return the STREAM_CLASS_PATH of each ALERT_STREAMS entry, in the order of the setting."""
+    return [alert_streams_entry['STREAM_CLASS_PATH'] for alert_streams_entry in settings.ALERT_STREAMS]
 
 
 def create_missing_alert_stream_states() -> None:

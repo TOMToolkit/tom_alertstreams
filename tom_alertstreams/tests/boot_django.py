@@ -34,6 +34,7 @@ def boot_django():
             'django.contrib.sites',
             APP_NAME,  # defined above
         ),
+        ROOT_URLCONF='tom_alertstreams.tests.urls',  # the Django admin, for test_admin.py
         EXTRA_FIELDS={},
         TIME_ZONE='UTC',
         USE_TZ=True,
