@@ -77,6 +77,10 @@ class AlertStream(abc.ABC):
     5. Optionally, get_available_topics(), for a broker that can list its topics. The Django
        admin offers the list as suggestions for the topic of a topic-handler mapping.
 
+    6. Optionally, get_kafka_consumer_configuration(), for a stream that reads from a Kafka
+       broker. ``readstreams set-offset`` needs it to change the offsets that the broker
+       stores for the stream's consumer group.
+
     What you call from listen():
 
     * self.config — the validated options, an instance of configuration_class.
@@ -212,6 +216,23 @@ class AlertStream(abc.ABC):
                 for the topic of a mapping of this stream.
         """
         raise NotImplementedError(f'{type(self).__qualname__} does not list the topics of its broker.')
+
+    def get_kafka_consumer_configuration(self) -> dict[str, Any]:
+        """Return the confluent-kafka configuration properties with which this stream's consumer connects.
+
+        Override this in a stream class that reads from a Kafka broker. ``readstreams set-offset``
+        connects with these properties, and changes the offsets of the consumer group that
+        ``group.id`` names.
+
+        Returns:
+            The properties by name: ``bootstrap.servers``, ``group.id`` and those for
+            authentication. Leave ``group.id`` out when the stream's options give no group ID.
+
+        Raises:
+            NotImplementedError: In this base class. ``readstreams set-offset`` then changes no
+                offsets for this stream.
+        """
+        raise NotImplementedError(f'{type(self).__qualname__} does not supply a Kafka configuration.')
 
     # ----- what this base class supplies to listen() -----
 

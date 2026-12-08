@@ -9,7 +9,8 @@ from __future__ import annotations
 import logging
 import re
 import time
-from typing import ClassVar, Literal
+from typing import Any, ClassVar, Literal
+from urllib.parse import urlsplit
 
 from hop import Stream
 from hop.auth import Auth
@@ -85,6 +86,15 @@ class HopskotchAlertStream(AlertStream):
         topics_on_broker = list_topics(self.config.URL, hop_auth, timeout=self.TOPIC_LIST_TIMEOUT_SECONDS)
         # Leave out Kafka's own topics, such as __consumer_offsets.
         return [topic for topic in topics_on_broker if not (topic.startswith('__') and '.' not in topic)]
+
+    def get_kafka_consumer_configuration(self) -> dict[str, Any]:
+        """Return the configuration properties with which hop-client connects this stream to the broker."""
+        hop_auth = Auth(self.config.USERNAME, self.config.PASSWORD)
+        return {
+            'bootstrap.servers': urlsplit(self.config.URL).netloc,  # kafka.scimma.org in kafka://kafka.scimma.org/
+            'group.id': self.config.GROUP_ID,
+            **hop_auth(),  # an Auth object, when called, returns its properties for authentication
+        }
 
     def get_handlers_for_topic(self, topic: str) -> list[AlertHandler]:
         """Return the handlers for an alert that arrived on the given topic.

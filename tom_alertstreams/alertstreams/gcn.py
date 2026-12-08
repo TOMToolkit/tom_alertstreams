@@ -11,6 +11,7 @@ from typing import Any
 
 from confluent_kafka import KafkaError, KafkaException
 from gcn_kafka import Consumer
+from gcn_kafka.core import get_config
 from pydantic import BaseModel, Field
 
 from tom_alertstreams.alertstreams.alertstream import AlertStream
@@ -75,6 +76,19 @@ class GCNKafkaAlertStream(AlertStream):
         finally:
             gcn_consumer.close()
         return sorted(cluster_metadata.topics)
+
+    def get_kafka_consumer_configuration(self) -> dict[str, Any]:
+        """Return the configuration properties with which gcn-kafka connects this stream to GCN."""
+        # get_config() is the function with which gcn-kafka's Consumer makes its properties from
+        # these arguments. In the 'consumer' mode it generates a group ID when KAFKA_CONFIG has
+        # none; in the 'admin' mode it does not, so the result then has no ``group.id``.
+        return get_config(
+            'admin',
+            self.config.KAFKA_CONFIG,
+            client_id=self.config.GCN_KAFKA_CLIENT_ID,
+            client_secret=self.config.GCN_KAFKA_CLIENT_SECRET,
+            domain=self.config.DOMAIN,
+        )
 
     def listen(self) -> None:
         """Connect to GCN once and receive alerts until a stop is requested.

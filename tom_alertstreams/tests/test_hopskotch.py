@@ -74,6 +74,26 @@ class HopskotchConfigTest(HopskotchTestCase):
         self.assertIn('START_POSITION', str(raised.exception))
 
 
+class HopskotchKafkaConsumerConfigurationTest(HopskotchTestCase):
+
+    def test_configuration_has_the_server_of_the_url_the_group_id_and_the_properties_of_the_auth_object(self) -> None:
+        # A hop Auth object, when called, returns its confluent-kafka properties for authentication.
+        self.auth_class_mock.return_value.return_value = {
+            'sasl.username': 'not-a-real-username', 'sasl.password': 'not-a-real-password',
+        }
+        alert_stream = HopskotchAlertStream(topic_handlers={}, **HOPSKOTCH_OPTIONS)
+
+        kafka_consumer_configuration = alert_stream.get_kafka_consumer_configuration()
+
+        self.auth_class_mock.assert_called_once_with('not-a-real-username', 'not-a-real-password')
+        self.assertEqual(kafka_consumer_configuration, {
+            'bootstrap.servers': 'kafka.scimma.org',
+            'group.id': 'not-a-real-username-group-for-tests',
+            'sasl.username': 'not-a-real-username',
+            'sasl.password': 'not-a-real-password',
+        })
+
+
 class HopskotchTopicPatternTest(HopskotchTestCase):
     """Which handlers a topic gets, and which topics are subscribed to, when a topic is a pattern."""
 

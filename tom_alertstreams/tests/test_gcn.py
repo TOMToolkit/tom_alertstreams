@@ -41,6 +41,28 @@ class GCNConfigTest(SimpleTestCase):
         self.assertIn('GCN_KAFKA_CLIENT_ID', str(raised.exception))
 
 
+class GCNKafkaConsumerConfigurationTest(SimpleTestCase):
+    """get_kafka_consumer_configuration() returns the properties that gcn-kafka makes from the options."""
+
+    def test_configuration_has_the_gcn_server_the_credentials_and_the_group_id_of_the_options(self) -> None:
+        alert_stream = GCNKafkaAlertStream(topic_handlers={}, **GCN_OPTIONS)
+
+        kafka_consumer_configuration = alert_stream.get_kafka_consumer_configuration()
+
+        self.assertEqual(kafka_consumer_configuration['bootstrap.servers'], 'kafka.gcn.nasa.gov')
+        self.assertEqual(kafka_consumer_configuration['sasl.oauthbearer.client.id'], 'not-a-real-client-id')
+        self.assertEqual(kafka_consumer_configuration['sasl.oauthbearer.client.secret'], 'not-a-real-client-secret')
+        self.assertEqual(kafka_consumer_configuration['group.id'], 'group-id-for-tests')
+
+    def test_configuration_has_no_group_id_when_the_options_have_none(self) -> None:
+        # gcn-kafka generates a group ID for a consumer whose options have none. That generated ID
+        # is not in the configuration: no stream connects with it a second time.
+        options_with_no_group_id = {**GCN_OPTIONS, 'KAFKA_CONFIG': {}}
+        alert_stream = GCNKafkaAlertStream(topic_handlers={}, **options_with_no_group_id)
+
+        self.assertNotIn('group.id', alert_stream.get_kafka_consumer_configuration())
+
+
 class GCNKafkaAlertStreamListenTest(SimpleTestCase):
     """listen() connects with the options, dispatches each alert, and closes the consumer."""
 

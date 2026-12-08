@@ -1,7 +1,8 @@
 """Tests for the ``list`` sub-command of ``readstreams``.
 
-The tests of ``readstreams check`` are in test_configuration_checks.py, and the tests of
-``readstreams`` with no sub-command are in test_alert_stream_threads.py.
+The tests of ``readstreams check`` are in test_configuration_checks.py, the tests of
+``readstreams set-offset`` are in test_kafka.py, and the tests of ``readstreams`` with no
+sub-command are in test_alert_stream_threads.py.
 """
 from __future__ import annotations
 

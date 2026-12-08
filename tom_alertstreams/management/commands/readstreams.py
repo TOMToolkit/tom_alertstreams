@@ -2,6 +2,8 @@ import logging
 import signal
 import time
 
+from confluent_kafka import KafkaException
+
 from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError, CommandParser
 from django.db import close_old_connections
@@ -17,7 +19,11 @@ from tom_alertstreams.services.alert_stream_threads import (
     write_reported_statuses,
 )
 from tom_alertstreams.services.configuration_checks import find_configuration_problems
-from tom_alertstreams.services.kafka import write_available_topics
+from tom_alertstreams.services.kafka import (
+    ConsumerGroupOffsets,
+    get_kafka_consumer_configuration_of_stream,
+    write_available_topics,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -36,6 +42,23 @@ class Command(BaseCommand):
         )
         subcommand_parsers.add_parser(
             'list', help='Print the state of each alert stream and its topic-handler mappings, then exit.'
+        )
+        set_offset_parser = subcommand_parsers.add_parser(
+            'set-offset',
+            help='Change the offsets that the Kafka broker stores for the consumer group of one stream, '
+                 'for one topic, then exit.',
+        )
+        set_offset_parser.add_argument(
+            'stream_class_path', help='The STREAM_CLASS_PATH of the stream, as "readstreams list" prints it.'
+        )
+        set_offset_parser.add_argument('topic', help='The topic whose stored offsets are changed.')
+        set_offset_parser.add_argument(
+            'position', choices=['earliest', 'latest'],
+            help='earliest: the stream then receives every alert that the broker still has. '
+                 'latest: the stream then receives only the alerts that are published after the change.',
+        )
+        set_offset_parser.add_argument(
+            '--no-input', action='store_false', dest='interactive', help='Do not ask for confirmation.'
         )
 
     def print_configuration_problems(self) -> None:
@@ -113,6 +136,50 @@ class Command(BaseCommand):
             for stream_class_path in stream_class_paths_with_no_entry:
                 self.stdout.write(f'    {stream_class_path}')
 
+    def set_offset(self, stream_class_path: str, topic: str, position: str, interactive: bool) -> None:
+        """Change the offsets that the broker stores for the consumer group of one stream, for one topic.
+
+        The stored and the new offset of each partition are printed first. The offsets are changed
+        when the person who runs the command types 'yes', or when ``interactive`` is False.
+
+        Raises:
+            ValueError, RuntimeError, confluent_kafka.KafkaException: If the offsets are not read
+                or not changed; the message says why.
+        """
+        # One ConsumerGroupOffsets, so one connection to the broker, reads the offsets and changes them.
+        consumer_group_offsets = ConsumerGroupOffsets(get_kafka_consumer_configuration_of_stream(stream_class_path))
+        stored_offsets, new_offsets = consumer_group_offsets.get_stored_and_new_offsets(topic, position)
+
+        # Print the stored and the new offset of each partition of the topic.
+        self.stdout.write(f'Topic {topic}, consumer group {consumer_group_offsets.group_id}:')
+        for stored_offset, new_offset in zip(stored_offsets, new_offsets):
+            # An offset below 0 is confluent-kafka's value for a partition with no stored offset.
+            stored_offset_text = stored_offset.offset if stored_offset.offset >= 0 else 'none'
+            self.stdout.write(
+                f'    partition {new_offset.partition}: stored offset {stored_offset_text}, '
+                f'new offset {new_offset.offset} ({position})'
+            )
+
+        if position == 'earliest':
+            number_of_alerts_received_again = sum(
+                stored_offset.offset - new_offset.offset
+                for stored_offset, new_offset in zip(stored_offsets, new_offsets)
+                if stored_offset.offset > new_offset.offset
+            )
+            self.stdout.write(
+                f'Alerts that the handlers of the topic then receive for the second time: '
+                f'{number_of_alerts_received_again}'
+            )
+
+        if interactive:
+            answer = input("Type 'yes' to change the stored offsets, or anything else to leave them: ")
+            if answer != 'yes':
+                self.stdout.write('The stored offsets are not changed.')
+                return
+
+        consumer_group_offsets.set_offsets(new_offsets)
+        self.stdout.write('The broker has stored the new offsets. The stream starts from them when it next connects.')
+
     def handle(self, *args, **options):
         # 1. Check for and execute sub-commands...
         if options['subcommand'] == 'check':
@@ -120,6 +187,18 @@ class Command(BaseCommand):
             return
         if options['subcommand'] == 'list':
             self.print_alert_stream_states()
+            return
+        if options['subcommand'] == 'set-offset':
+            self.print_configuration_problems()  # set-offset creates the stream from its ALERT_STREAMS entry
+            try:
+                self.set_offset(
+                    options['stream_class_path'], options['topic'], options['position'], options['interactive']
+                )
+            except (ValueError, RuntimeError, KafkaException) as error:
+                # What tom_alertstreams.services.kafka raises when it refuses, and what the client
+                # library raises for an answer of the broker. NotImplementedError (a stream class
+                # with no Kafka configuration) is a RuntimeError.
+                raise CommandError(str(error)) from error
             return
 
         # 2. No sub-command: listen to the streams until Ctrl-C or SIGTERM.

@@ -278,10 +278,9 @@ files = [
 name = "confluent-kafka"
 version = "2.16.2"
 description = "Confluent's Python client for Apache Kafka"
-optional = true
+optional = false
 python-versions = ">=3.9"
 groups = ["main"]
-markers = "extra == \"gcn\" or extra == \"hopskotch\""
 files = [
     {file = "confluent_kafka-2.16.2-cp310-cp310-macosx_10_9_x86_64.whl", hash = "sha256:9b95662ce1d8181d0c29a5c008434a3da7b3511f083695d238cc51ccf581e422"},
     {file = "confluent_kafka-2.16.2-cp310-cp310-macosx_11_0_arm64.whl", hash = "sha256:9ac54d68e98130c79074a8da93ba0e2c835e8cd02a997a831702875e38460808"},
@@ -1000,4 +999,4 @@ test = ["coverage"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.10"
-content-hash = "c19755414e295273e5ea00fb5d4b32595f7c28f4abf5a1d6b320f478ca02c55d"
+content-hash = "d4dfacb7911e1566a93f60148d075fb4b59fb69128dd7a7b5c556d28c8845ba9"

@@ -37,10 +37,11 @@ requires-python = ">=3.10"
 dependencies = [
     "django >=4.2,<6",
     "pydantic >=2.0,<3",
+    "confluent-kafka >=2.3,<3",
 ]
 
-# A stream class that tom-alertstreams supplies needs the client library of its broker.
-# Each client library is an extra, so a TOM installs only the clients of the streams it reads:
+
+# Each broker client library is optional. For example, to install a needed stream client:
 #     pip install "tom-alertstreams[gcn]"
 [project.optional-dependencies]
 gcn = [
