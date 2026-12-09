@@ -28,12 +28,9 @@ class GCNConfig(BaseModel):
         DOMAIN: The GCN domain to connect to.
         KAFKA_CONFIG: confluent-kafka configuration properties, given to the consumer unchanged.
             Set ``group.id`` here. Without it, gcn-kafka generates a new group ID for each
-            connection, and alerts published while the stream is not connected are not received.
+            connection.
     """
-    # A settings file usually reads these two with os.environ.get(name, ''), which gives an
-    # empty string when the variable is not set. min_length=1 refuses that when the stream is
-    # created, with a message that names the option.
-    GCN_KAFKA_CLIENT_ID: str = Field(min_length=1)
+    GCN_KAFKA_CLIENT_ID: str = Field(min_length=1)  # don't validate the emtpy string
     GCN_KAFKA_CLIENT_SECRET: str = Field(min_length=1)
     DOMAIN: str = 'gcn.nasa.gov'
     KAFKA_CONFIG: dict[str, Any] = {}
@@ -63,7 +60,8 @@ class GCNKafkaAlertStream(AlertStream):
     config: GCNConfig  # specify type of this base class property in this subclass
 
     def get_available_topics(self) -> list[str]:
-        """Ask GCN for the names of its topics."""
+        """Ask GCN for its topics."""
+        # create a consumer for the purpose of listing the available topic
         gcn_consumer = Consumer(
             config=self.config.KAFKA_CONFIG,
             client_id=self.config.GCN_KAFKA_CLIENT_ID,
@@ -94,20 +92,35 @@ class GCNKafkaAlertStream(AlertStream):
         """Connect to GCN once and receive alerts until a stop is requested.
 
         Raises:
-            confluent_kafka.KafkaException: If the consumer cannot authenticate (GCN does not accept
-                the client ID and the client secret).
+            confluent_kafka.KafkaException: If GCN's token server answers a request for a token
+                and gives none (it does not accept the client ID and the client secret, or its
+                rate limit is exceeded).
         """
+        # first define the error call back function
         def raise_authentication_error(kafka_error: KafkaError) -> None:
-            """Raise the error when it is an authentication error.
+            """Raise the error when it is an authentication error that GCN's token server answered with.
 
-            The consumer calls this function, inside consume(), for each error that is not about
-            one message. When GCN does not accept the credentials, consume() returns no message
-            and raises nothing, so without this function the stream would wait with no sign of
-            the error. The consumer deals with its other errors itself: for example, it tries the
-            next address of a broker when one cannot be reached.
+            This is the consumer's error callback, passed to the consumer in it's config.
+
+            The consumer asks GCN's token server for a token when it connects, and for the next
+            token before one expires. Each request that fails is an _AUTHENTICATION error; only
+            the text of the error says why it failed.
             """
-            if kafka_error.code() == KafkaError._AUTHENTICATION:
-                raise KafkaException(kafka_error)
+            if kafka_error.code() != KafkaError._AUTHENTICATION:
+                return  # ignore non _AUTHENTICATION errors
+
+            # warn about libcurl errors, but don't raise an exception
+            libcurl_errors = (
+                'Failed to connect', 'Could not resolve host', 'Connection timed out',
+            )
+            if any(text in kafka_error.str() for text in libcurl_errors):
+                logger.warning(
+                    f'GCNKafkaAlertStream: a request for a token did not arrive at the token server '
+                    f'({kafka_error.str()}). The consumer asks again by itself.'
+                )
+                return
+
+            raise KafkaException(kafka_error)  # raising will close the consumer
 
         gcn_consumer = Consumer(
             config={**self.config.KAFKA_CONFIG, 'error_cb': raise_authentication_error},

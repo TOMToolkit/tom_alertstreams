@@ -148,12 +148,39 @@ class GCNKafkaAlertStreamListenTest(SimpleTestCase):
         # The function that listen() gave to the consumer. The consumer calls it inside consume().
         error_callback = self.consumer_class_mock.call_args.kwargs['config']['error_cb']
 
-        with self.assertRaises(KafkaException) as raised:
-            error_callback(KafkaError(KafkaError._AUTHENTICATION, 'Failed to acquire SASL OAUTHBEARER token'))
-        self.assertIn('Failed to acquire SASL OAUTHBEARER token', str(raised.exception))
+        # The token server refused the credentials; and the token server accepted the connection
+        # and then sent no answer, so the request may have arrived.
+        texts_of_the_error = [
+            'Failed to acquire SASL OAUTHBEARER token: {"error":"invalid_client"}',
+            'Failed to acquire SASL OAUTHBEARER token: Operation timed out after 20001 milliseconds with 0 bytes '
+            'received',
+        ]
+        for text_of_the_error in texts_of_the_error:
+            with self.subTest(text_of_the_error=text_of_the_error), self.assertRaises(KafkaException) as raised:
+                error_callback(KafkaError(KafkaError._AUTHENTICATION, text_of_the_error))
+            self.assertIn(text_of_the_error, str(raised.exception))
 
         # An address of a broker cannot be reached. The consumer tries the next one; nothing is raised.
         error_callback(KafkaError(KafkaError._TRANSPORT, 'Failed to connect to broker'))
+
+    def test_token_request_that_did_not_arrive_at_the_token_server_is_logged_and_not_raised(self) -> None:
+        self.make_consume_return_once([])
+        self.alert_stream.listen()
+        error_callback = self.consumer_class_mock.call_args.kwargs['config']['error_cb']
+
+        # The texts that confluent-kafka 2.16.2 gave for a token server whose port is closed, whose
+        # host name does not resolve, and with which the connection was never completed.
+        texts_of_the_error = [
+            'Failed to acquire SASL OAUTHBEARER token: Failed to connect to auth.gcn.nasa.gov:443 after 0 ms: '
+            'Could not connect to server',
+            'Failed to acquire SASL OAUTHBEARER token: Could not resolve host: auth.gcn.nasa.gov',
+            'Failed to acquire SASL OAUTHBEARER token: Connection timed out after 20001 milliseconds',
+        ]
+        for text_of_the_error in texts_of_the_error:
+            with self.subTest(text_of_the_error=text_of_the_error), \
+                    self.assertLogs(GCN_MODULE, level='WARNING') as captured_logs:
+                error_callback(KafkaError(KafkaError._AUTHENTICATION, text_of_the_error))  # raises nothing
+            self.assertIn(text_of_the_error, captured_logs.output[0])
 
     def test_consumer_is_closed_when_a_stop_is_requested(self) -> None:
         self.make_consume_return_once([])
