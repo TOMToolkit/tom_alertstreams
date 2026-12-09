@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+from typing import Any
 
 from django.conf import settings
 from django.db import transaction
@@ -17,6 +18,22 @@ logger = logging.getLogger(__name__)
 def get_stream_class_paths() -> list[str]:
     """Return the STREAM_CLASS_PATH of each ALERT_STREAMS entry, in the order of the setting."""
     return [alert_streams_entry['STREAM_CLASS_PATH'] for alert_streams_entry in settings.ALERT_STREAMS]
+
+
+def get_options_of_stream(stream_class_path: str) -> dict[str, Any]:
+    """Return the OPTIONS of the ALERT_STREAMS entry with the given STREAM_CLASS_PATH.
+
+    Raises:
+        ValueError: If ALERT_STREAMS has no entry with that STREAM_CLASS_PATH.
+    """
+    for alert_streams_entry in settings.ALERT_STREAMS:
+        if alert_streams_entry['STREAM_CLASS_PATH'] == stream_class_path:
+            return alert_streams_entry.get('OPTIONS', {})
+
+    raise ValueError(
+        f'ALERT_STREAMS has no entry with the STREAM_CLASS_PATH {stream_class_path!r}. '
+        f'"readstreams list" prints the STREAM_CLASS_PATH of each stream.'
+    )
 
 
 def create_missing_alert_stream_states() -> None:

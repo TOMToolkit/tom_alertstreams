@@ -1,4 +1,4 @@
-"""Tests for tom_alertstreams/services/kafka.py and for ``readstreams set-offset``.
+"""Tests for tom_alertstreams/services/kafka.py, ``readstreams refresh-topics`` and ``readstreams set-offset``.
 
 The GCN stream class is the one that lists topics in these tests. ``gcn_kafka.Consumer`` is replaced
 by a mock, so no test connects to GCN.
@@ -95,6 +95,71 @@ class WriteAvailableTopicsTest(TestCase):
         self.assertIn('GCNKafkaAlertStream: the topics of the broker could not be fetched', captured_logs.output[0])
         self.gcn_stream_state.refresh_from_db()
         self.assertIsNone(self.gcn_stream_state.available_topics_time)
+
+    def test_broker_is_not_asked_when_the_topics_were_written_less_than_24_hours_ago(self) -> None:
+        AlertStreamState.objects.filter(pk=self.gcn_stream_state.pk).update(
+            available_topics=['gcn.heartbeat'], available_topics_time=timezone.now() - datetime.timedelta(hours=23)
+        )
+
+        write_available_topics()
+
+        self.gcn_consumer_mock.list_topics.assert_not_called()
+        self.gcn_stream_state.refresh_from_db()
+        self.assertEqual(self.gcn_stream_state.available_topics, ['gcn.heartbeat'])
+
+    def test_broker_is_asked_when_max_age_is_zero_and_the_topics_were_written_now(self) -> None:
+        AlertStreamState.objects.filter(pk=self.gcn_stream_state.pk).update(
+            available_topics=['gcn.heartbeat'], available_topics_time=timezone.now()
+        )
+        self.gcn_consumer_mock.list_topics.return_value.topics = {'gcn.heartbeat': Mock(), 'gcn.circulars': Mock()}
+
+        write_available_topics(max_age=datetime.timedelta(0))
+
+        self.gcn_stream_state.refresh_from_db()
+        self.assertEqual(self.gcn_stream_state.available_topics, ['gcn.circulars', 'gcn.heartbeat'])
+
+    def test_broker_is_asked_when_the_topics_were_written_more_than_24_hours_ago(self) -> None:
+        AlertStreamState.objects.filter(pk=self.gcn_stream_state.pk).update(
+            available_topics=['gcn.heartbeat'], available_topics_time=timezone.now() - datetime.timedelta(hours=25)
+        )
+        self.gcn_consumer_mock.list_topics.return_value.topics = {'gcn.heartbeat': Mock(), 'gcn.circulars': Mock()}
+
+        write_available_topics()
+
+        self.gcn_stream_state.refresh_from_db()
+        self.assertEqual(self.gcn_stream_state.available_topics, ['gcn.circulars', 'gcn.heartbeat'])
+
+
+@override_settings(ALERT_STREAMS=[GCN_ENTRY, FAKE_ENTRY])
+class ReadstreamsRefreshTopicsTest(TestCase):
+    """``readstreams refresh-topics`` asks every broker, and prints what the record of each stream then has."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        consumer_class_patcher = patch(f'{GCN_MODULE}.Consumer')
+        self.gcn_consumer_mock = consumer_class_patcher.start().return_value
+        self.addCleanup(consumer_class_patcher.stop)
+
+        self.printed_text = io.StringIO()  # what the command prints
+
+    def test_broker_is_asked_although_its_topics_were_written_now_and_their_number_is_printed(self) -> None:
+        AlertStreamState.objects.create(
+            stream_class_path=GCN_CLASS_PATH, available_topics=['gcn.heartbeat'], available_topics_time=timezone.now()
+        )
+        self.gcn_consumer_mock.list_topics.return_value.topics = {'gcn.heartbeat': Mock(), 'gcn.circulars': Mock()}
+
+        call_command('readstreams', 'refresh-topics', stdout=self.printed_text)
+
+        self.gcn_consumer_mock.list_topics.assert_called_once()
+        self.assertIn(f'{GCN_CLASS_PATH}: 2 topics, written ', self.printed_text.getvalue())
+
+    def test_stream_whose_class_does_not_list_topics_is_printed_with_no_topics(self) -> None:
+        AlertStreamState.objects.create(stream_class_path=FAKE_CLASS_PATH)
+        self.gcn_consumer_mock.list_topics.return_value.topics = {}
+
+        call_command('readstreams', 'refresh-topics', stdout=self.printed_text)
+
+        self.assertIn(f'{FAKE_CLASS_PATH}: no topics written', self.printed_text.getvalue())
 
 
 def create_alert_stream_state(reported_status: str, report_is_valid: bool) -> AlertStreamState:

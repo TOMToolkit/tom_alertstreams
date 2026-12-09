@@ -1,3 +1,4 @@
+import datetime
 import logging
 import signal
 import time
@@ -10,7 +11,7 @@ from django.db import close_old_connections
 from django.utils import timezone
 
 from tom_alertstreams.models import AlertStreamState
-from tom_alertstreams.services.alert_stream_states import create_missing_alert_stream_states
+from tom_alertstreams.services.alert_stream_states import create_missing_alert_stream_states, get_stream_class_paths
 from tom_alertstreams.services.alert_stream_threads import (
     AlertStreamThread,
     invalidate_reported_statuses,
@@ -42,6 +43,12 @@ class Command(BaseCommand):
         )
         subcommand_parsers.add_parser(
             'list', help='Print the state of each alert stream and its topic-handler mappings, then exit.'
+        )
+        subcommand_parsers.add_parser(
+            'refresh-topics',
+            help='Ask the broker of each alert stream for its topics, which the Django admin offers as '
+                 'suggestions, then exit. A readstreams that is listening is not interrupted. When readstreams '
+                 'starts, it asks a broker only if the topics were written more than 24 hours ago.',
         )
         set_offset_parser = subcommand_parsers.add_parser(
             'set-offset',
@@ -136,6 +143,24 @@ class Command(BaseCommand):
             for stream_class_path in stream_class_paths_with_no_entry:
                 self.stdout.write(f'    {stream_class_path}')
 
+    def refresh_topics(self) -> None:
+        """Ask every broker for its topics, and print how many topics the record of each stream then has."""
+        write_available_topics(max_age=datetime.timedelta(0))  # no topics are that new: every broker is asked
+
+        # A request that failed left the record as it was, and is in the log as a warning.
+        alert_stream_states = AlertStreamState.objects.filter(
+            stream_class_path__in=get_stream_class_paths()
+        ).order_by('stream_class_path')
+        for alert_stream_state in alert_stream_states:
+            if alert_stream_state.available_topics_time is None:
+                self.stdout.write(f'{alert_stream_state.stream_class_path}: no topics written')
+            else:
+                written_time = timezone.localtime(alert_stream_state.available_topics_time)
+                self.stdout.write(
+                    f'{alert_stream_state.stream_class_path}: {len(alert_stream_state.available_topics)} topics, '
+                    f'written {written_time:%Y-%m-%d %H:%M:%S %Z}'
+                )
+
     def set_offset(self, stream_class_path: str, topic: str, position: str, interactive: bool) -> None:
         """Change the offsets that the broker stores for the consumer group of one stream, for one topic.
 
@@ -188,6 +213,10 @@ class Command(BaseCommand):
         if options['subcommand'] == 'list':
             self.print_alert_stream_states()
             return
+        if options['subcommand'] == 'refresh-topics':
+            self.print_configuration_problems()  # refresh-topics creates each stream from its ALERT_STREAMS entry
+            self.refresh_topics()
+            return
         if options['subcommand'] == 'set-offset':
             self.print_configuration_problems()  # set-offset creates the stream from its ALERT_STREAMS entry
             try:
@@ -204,7 +233,9 @@ class Command(BaseCommand):
         # 2. No sub-command: listen to the streams until Ctrl-C or SIGTERM.
         self.print_configuration_problems()
         create_missing_alert_stream_states()
-        write_available_topics()  # for the suggestions of the Django admin; one request to each broker
+        # For the suggestions of the Django admin. A broker whose topics were written less than 24
+        # hours ago (the default max_age) is not asked; ``readstreams refresh-topics`` asks it.
+        write_available_topics()
 
         # SIGTERM (sent by ``kill``, ``docker stop`` and systemd) is handled as Ctrl-C is:
         # with this handler, Python raises KeyboardInterrupt in this thread.
