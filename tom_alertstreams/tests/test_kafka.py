@@ -243,7 +243,9 @@ class GetKafkaConsumerConfigurationOfStreamTest(TestCase):
                 with self.assertRaises(RuntimeError) as raised:
                     get_kafka_consumer_configuration_of_stream(GCN_CLASS_PATH)
 
-                self.assertIn(f'readstreams is listening to {GCN_CLASS_PATH}', str(raised.exception))
+                self.assertIn(
+                    f'The status of {GCN_CLASS_PATH} is "{reported_status.value}"', str(raised.exception)
+                )
                 alert_stream_state.delete()
 
     def test_stream_that_readstreams_does_not_listen_to_is_not_refused(self) -> None:
@@ -465,7 +467,7 @@ class ReadstreamsSetOffsetTest(TestCase):
                 stdout=self.printed_text,
             )
 
-        self.assertIn(f'readstreams is listening to {GCN_CLASS_PATH}', str(raised.exception))
+        self.assertIn(f'The status of {GCN_CLASS_PATH} is "listening"', str(raised.exception))
         self.admin_client_class_mock.assert_not_called()
 
     def test_stream_class_path_with_no_entry_is_refused(self) -> None:

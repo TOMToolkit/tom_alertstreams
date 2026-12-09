@@ -45,52 +45,64 @@ class AlertStreamThreadTest(SimpleTestCase):
     def setUp(self) -> None:
         super().setUp()
         self.fake_alert_stream = FakeAlertStream(topic_handlers={}, **FAKE_OPTIONS)
-        self.fake_alert_stream.RESTART_DELAY_SECONDS = 0.0  # these tests do not wait
 
-    def test_listen_that_raised_is_called_again(self) -> None:
-        def raise_then_request_stop() -> None:
-            """The first call of listen() raises. The second requests the stop that ends run()."""
-            if self.fake_alert_stream.listen.call_count == 1:
-                raise RuntimeError('broker connection lost')
-            self.fake_alert_stream.request_stop()
-        self.fake_alert_stream.listen = Mock(side_effect=raise_then_request_stop)
+    def test_listen_that_raised_is_not_called_again_and_its_error_is_kept(self) -> None:
+        self.fake_alert_stream.listen = Mock(side_effect=RuntimeError('broker connection lost'))
 
         fake_alert_stream_thread = AlertStreamThread(self.fake_alert_stream)
         with self.assertLogs(ALERT_STREAM_THREADS_MODULE, level='ERROR') as captured_logs:
             fake_alert_stream_thread.run()
 
-        self.assertEqual(self.fake_alert_stream.listen.call_count, 2)
+        self.fake_alert_stream.listen.assert_called_once_with()
+        # One log record for the failure. It says what listen() raised and how the stream is started again.
+        self.assertEqual(len(captured_logs.output), 1)
         self.assertIn('FakeAlertStream: listen() raised RuntimeError: broker connection lost', captured_logs.output[0])
-        # The error is kept. listen_failed is False again, because the second call of listen() did not raise.
+        self.assertIn('To start it again, set it inactive in the Django admin', captured_logs.output[0])
         self.assertEqual(fake_alert_stream_thread.last_error, 'RuntimeError: broker connection lost')
         self.assertIsNotNone(fake_alert_stream_thread.last_error_time)
-        self.assertFalse(fake_alert_stream_thread.listen_failed)
-
-    def test_listen_failed_is_true_while_the_thread_waits_to_call_listen_again(self) -> None:
-        self.fake_alert_stream.listen = Mock(side_effect=RuntimeError('broker connection lost'))
-        # The stop is requested during the wait that follows the exception, so run() ends there.
-        self.fake_alert_stream.wait_for_stop = Mock(
-            side_effect=lambda timeout_seconds: self.fake_alert_stream.request_stop()
-        )
-
-        fake_alert_stream_thread = AlertStreamThread(self.fake_alert_stream)
-        with self.assertLogs(ALERT_STREAM_THREADS_MODULE, level='ERROR'):
-            fake_alert_stream_thread.run()
-
         self.assertTrue(fake_alert_stream_thread.listen_failed)
 
-    def test_listen_that_returned_although_no_stop_was_requested_is_called_again(self) -> None:
-        def return_then_request_stop() -> None:
-            """The first call of listen() returns. The second requests the stop that ends run()."""
-            if self.fake_alert_stream.listen.call_count == 2:
-                self.fake_alert_stream.request_stop()
-        self.fake_alert_stream.listen = Mock(side_effect=return_then_request_stop)
+    def test_listen_that_returned_although_no_stop_was_requested_is_kept_as_an_error(self) -> None:
+        self.fake_alert_stream.listen = Mock()  # returns at once
 
-        with self.assertLogs(ALERT_STREAM_THREADS_MODULE, level='WARNING') as captured_logs:
-            AlertStreamThread(self.fake_alert_stream).run()
+        fake_alert_stream_thread = AlertStreamThread(self.fake_alert_stream)
+        with self.assertLogs(ALERT_STREAM_THREADS_MODULE, level='ERROR') as captured_logs:
+            fake_alert_stream_thread.run()
 
-        self.assertEqual(self.fake_alert_stream.listen.call_count, 2)
-        self.assertIn('FakeAlertStream: listen() ended. It is called again in 0.0 s.', captured_logs.output[0])
+        self.fake_alert_stream.listen.assert_called_once_with()
+        self.assertIn('FakeAlertStream: listen() returned although no stop was requested', captured_logs.output[0])
+        self.assertEqual(fake_alert_stream_thread.last_error, 'listen() returned although no stop was requested')
+        self.assertIsNotNone(fake_alert_stream_thread.last_error_time)
+        self.assertTrue(fake_alert_stream_thread.listen_failed)
+
+    def test_listen_that_returned_after_a_stop_request_is_not_an_error(self) -> None:
+        self.fake_alert_stream.request_stop()  # listen() of FakeAlertStream then returns at once
+
+        fake_alert_stream_thread = AlertStreamThread(self.fake_alert_stream)
+        with self.assertLogs(ALERT_STREAM_THREADS_MODULE, level='INFO') as captured_logs:
+            fake_alert_stream_thread.run()
+
+        self.assertIn('FakeAlertStream: stopped.', captured_logs.output[0])
+        self.assertFalse(fake_alert_stream_thread.listen_failed)
+        self.assertIsNone(fake_alert_stream_thread.last_error_time)
+
+    def test_listen_that_raised_after_a_stop_request_is_logged_and_is_not_kept_as_an_error(self) -> None:
+        self.fake_alert_stream.request_stop()
+        self.fake_alert_stream.listen = Mock(side_effect=RuntimeError('the consumer was not closed'))
+
+        fake_alert_stream_thread = AlertStreamThread(self.fake_alert_stream)
+        with self.assertLogs(ALERT_STREAM_THREADS_MODULE, level='ERROR') as captured_logs:
+            fake_alert_stream_thread.run()
+
+        # One log record, with no instruction for a person: the stream did not end by itself.
+        self.assertEqual(len(captured_logs.output), 1)
+        self.assertIn(
+            'FakeAlertStream: after a stop was requested, listen() raised RuntimeError: the consumer was not closed',
+            captured_logs.output[0],
+        )
+        self.assertNotIn('To start it again', captured_logs.output[0])
+        self.assertFalse(fake_alert_stream_thread.listen_failed)
+        self.assertIsNone(fake_alert_stream_thread.last_error_time)
 
 
 @override_settings(ALERT_STREAMS=[FAKE_ENTRY])
@@ -190,6 +202,31 @@ class StartAndStopAlertStreamThreadsTest(TestCase):
         self.assertIsNot(second_thread, first_thread)
         self.assertTrue(second_thread.is_alive())
 
+    def test_stream_whose_listen_raised_is_started_again_only_after_its_record_was_not_active(self) -> None:
+        # The listen() of the stream raises at once, and its thread ends.
+        with patch.object(FakeAlertStream, 'listen', side_effect=RuntimeError('broker connection lost')), \
+                self.assertLogs(ALERT_STREAM_THREADS_MODULE, level='ERROR'):
+            start_and_stop_alert_stream_threads(self.alert_stream_threads)
+            thread_that_ended = self.alert_stream_threads[FAKE_CLASS_PATH]
+            thread_that_ended.join(timeout=5.0)
+
+        # 1. The record is as it was: the thread that ended is kept, and no stream is started.
+        start_and_stop_alert_stream_threads(self.alert_stream_threads)
+        self.assertIs(self.alert_stream_threads[FAKE_CLASS_PATH], thread_that_ended)
+        self.assertFalse(thread_that_ended.is_alive())
+
+        # 2. A person sets the stream inactive: the thread is removed.
+        self.fake_stream_state.active = False
+        self.fake_stream_state.save()
+        start_and_stop_alert_stream_threads(self.alert_stream_threads)
+        self.assertEqual(self.alert_stream_threads, {})
+
+        # 3. The person sets the stream active: a new stream is started.
+        self.fake_stream_state.active = True
+        self.fake_stream_state.save()
+        start_and_stop_alert_stream_threads(self.alert_stream_threads)
+        self.assertTrue(self.alert_stream_threads[FAKE_CLASS_PATH].is_alive())
+
     def test_stop_alert_stream_threads_returns_when_every_thread_has_ended(self) -> None:
         start_and_stop_alert_stream_threads(self.alert_stream_threads)
         fake_alert_stream_thread = self.alert_stream_threads[FAKE_CLASS_PATH]
@@ -236,7 +273,7 @@ class WriteReportedStatusesTest(TestCase):
         self.assertEqual(self.fake_stream_state.last_error_time, self.time_of_earlier_error)
 
     def test_stream_whose_listen_raised_is_reported_as_error_with_the_exception_and_its_time(self) -> None:
-        # A thread as it is while it waits to call listen() again. It is not started.
+        # A thread as it is after its listen() raised. It is not started.
         time_of_error = timezone.now()
         fake_alert_stream_thread = AlertStreamThread(FakeAlertStream(topic_handlers={}, **FAKE_OPTIONS))
         fake_alert_stream_thread.listen_failed = True

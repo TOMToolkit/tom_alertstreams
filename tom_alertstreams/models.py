@@ -27,7 +27,7 @@ class AlertStreamState(models.Model):
 
     class ReportedStatus(models.TextChoices):
         LISTENING = 'listening', 'listening'
-        ERROR = 'error', 'error'  # listen() raised, and is called again after a delay
+        ERROR = 'error', 'error'  # listen() ended although no stop was requested; a person starts it again
         STOPPED = 'stopped', 'stopped'  # the stream is not active
         NO_TOPIC_HANDLER_MAPPINGS = 'no_topic_handler_mappings', 'no topic-handler mapping'
 

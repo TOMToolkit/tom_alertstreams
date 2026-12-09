@@ -12,66 +12,96 @@ from django.utils.module_loading import import_string
 from tom_alertstreams.alert_handler_registry import AlertHandler, registered_alert_handlers
 from tom_alertstreams.alertstreams.alertstream import AlertStream
 from tom_alertstreams.models import AlertStreamState
+from tom_alertstreams.services.alert_stream_states import get_options_of_stream, get_stream_class_paths
 
 logger = logging.getLogger(__name__)
 
 
 class AlertStreamThread(threading.Thread):
-    """Calls the listen() of one AlertStream until the stream is asked to stop."""
+    """Calls the listen() of one AlertStream, once.
+
+    The thread ends when listen() returns or raises. readstreams does not call listen() again:
+    most failures of listen() need a person (credentials that are refused, a topic that does
+    not exist), and each new call is a new client of the broker. A stream whose listen() ended
+    although no stop was requested is reported as ``error`` until a person starts it again
+    (see start_and_stop_alert_stream_threads()).
+    """
 
     def __init__(self, alert_stream: AlertStream) -> None:
         # daemon=True: the thread does not keep the process running when readstreams ends.
         super().__init__(name=type(alert_stream).__qualname__, daemon=True)
         self.alert_stream = alert_stream
 
-        # What write_reported_statuses() reads. listen_failed is True from the time listen() raised
-        # until listen() is called again. The last error and its time are kept after that.
+        # What write_reported_statuses() reads. listen_failed is True when listen() has ended
+        # although no stop was requested: it raised, or it returned.
         self.listen_failed = False
         self.last_error = ''
         self.last_error_time: datetime.datetime | None = None
 
     def run(self) -> None:
-        """Call listen(). When it raises, or returns although no stop was requested, call it again after a delay."""
+        """Call listen(). Keep the error when it raises or returns although no stop was requested."""
         subclass_name = type(self.alert_stream).__qualname__
-        restart_delay_seconds = self.alert_stream.RESTART_DELAY_SECONDS
+        # The end of the one log record that is written for a stream that has ended by itself.
+        how_to_start_again = (
+            'The stream has ended. To start it again, set it inactive in the Django admin, wait for the '
+            'status "stopped", and set it active; or restart readstreams.'
+        )
 
-        while not self.alert_stream.stop_requested:
-            self.listen_failed = False
-            try:
-                self.alert_stream.listen()
-            except Exception as error:
-                logger.exception(f'{subclass_name}: listen() raised {type(error).__name__}: {error}')
-                self.last_error = f'{type(error).__name__}: {error}'
-                self.last_error_time = timezone.now()
-                self.listen_failed = True
+        try:
+            self.alert_stream.listen()
+        except Exception as error:
+            error_text = f'{type(error).__name__}: {error}'
+            # logger.exception() adds the traceback to the log record.
+            if self.alert_stream.stop_requested:
+                # The stream was being stopped: it has not ended by itself, and no person has to start it.
+                logger.exception(f'{subclass_name}: after a stop was requested, listen() raised {error_text}.')
+                return
+            self.last_error = error_text
+            logger.exception(f'{subclass_name}: listen() raised {self.last_error}. {how_to_start_again}')
+        else:
+            if self.alert_stream.stop_requested:
+                logger.info(f'{subclass_name}: stopped.')
+                return
+            self.last_error = 'listen() returned although no stop was requested'
+            logger.error(f'{subclass_name}: {self.last_error}. {how_to_start_again}')
 
-            if not self.alert_stream.stop_requested:
-                logger.warning(f'{subclass_name}: listen() ended. It is called again in {restart_delay_seconds} s.')
-                self.alert_stream.wait_for_stop(restart_delay_seconds)
-
-        logger.info(f'{subclass_name}: stopped.')
+        self.last_error_time = timezone.now()
+        self.listen_failed = True
 
 
 def start_and_stop_alert_stream_threads(alert_stream_threads: dict[str, AlertStreamThread]) -> None:
     """Start and stop threads so that the running streams are those of the AlertStreamState records.
 
-    ``readstreams`` calls this every few seconds. For each ALERT_STREAMS entry:
+    ``readstreams`` calls this every few seconds. Each stream is in one of three states. A call
+    reads the record of each stream and follows the arrows whose label fits the record::
 
-    - A stream is started when its record is active and has a topic-handler mapping.
-    - A running stream is asked to stop when its record is no longer active or its mappings have
-      changed. A later call, made after its listen() has returned, starts it with the new mappings.
+        +---------------+   inactive, or its mappings changed   +-----------+
+        |   listening   | ------------------------------------> |  stopped  |
+        | listen() runs | <------------------------------------ | no thread |
+        +---------------+   active, with a mapping              +-----------+
+                |                                                     ^
+                | listen() ends by itself                             |
+                | (in AlertStreamThread.run(), not here)              |
+                v                                                     |
+        +--------------------+   inactive, or its mappings changed    |
+        |       error        | ---------------------------------------+
+        | listen() has ended |
+        +--------------------+
+
+    - No arrow goes from ``error`` to ``listening``. listen() is not called again, so a stream
+      stays in ``error`` until a person changes its record.
+    - When the mappings have changed, both arrows are followed: the stream is stopped, and a new
+      stream is started with the new mappings.
+    - The arrow from ``listening`` to ``stopped`` takes two calls: the first asks the stream to
+      stop, and the second removes its thread when listen() has returned.
 
     Args:
-        alert_stream_threads: The thread of each running stream, by stream class path. This
-            function adds and removes threads. The caller starts with an empty dict and passes
-            the same dict in each call.
+        alert_stream_threads: The thread of each stream that was started, by stream class path.
+            This function adds and removes threads. The caller starts with an empty dict and
+            passes the same dict in each call.
     """
-    options_by_stream_class_path = {
-        alert_streams_entry['STREAM_CLASS_PATH']: alert_streams_entry.get('OPTIONS', {})
-        for alert_streams_entry in settings.ALERT_STREAMS
-    }
     alert_stream_states = AlertStreamState.objects.filter(
-        stream_class_path__in=options_by_stream_class_path.keys()
+        stream_class_path__in=get_stream_class_paths()
     ).prefetch_related('topic_handler_mappings')
 
     for alert_stream_state in alert_stream_states:
@@ -88,7 +118,8 @@ def start_and_stop_alert_stream_threads(alert_stream_threads: dict[str, AlertStr
                         registered_alert_handlers[topic_handler_mapping.handler]
                     )
 
-        # A running stream: leave it when it listens with the wanted topic handlers. Else ask it to stop.
+        # A stream that has a thread: leave it when it was started with the wanted topic handlers.
+        # That also leaves a stream whose listen() has ended by itself. Else ask it to stop.
         alert_stream_thread = alert_stream_threads.get(stream_class_path)
         if alert_stream_thread is not None:
             # The comparison includes the order of the topics (the order of Hopskotch's patterns).
@@ -112,7 +143,7 @@ def start_and_stop_alert_stream_threads(alert_stream_threads: dict[str, AlertStr
         if wanted_topic_handlers:
             stream_class = import_string(stream_class_path)
             alert_stream = stream_class(
-                topic_handlers=wanted_topic_handlers, **options_by_stream_class_path[stream_class_path]
+                topic_handlers=wanted_topic_handlers, **get_options_of_stream(stream_class_path)
             )
             alert_stream_threads[stream_class_path] = AlertStreamThread(alert_stream)
             alert_stream_threads[stream_class_path].start()

@@ -33,8 +33,8 @@ class AlertStream(abc.ABC):
     alerts from the broker: a subclass writes that, in listen(). It passes each alert to the
     handlers of the alert's topic: this class does that, in dispatch_alert(). Its options and
     its topic handlers are given to it when it is created; it reads neither the settings nor
-    the database. Starting a stream, and starting it again after a failure, is not a job of
-    this class: the code that calls listen() does that.
+    the database. Starting a stream is not a job of this class: the code that calls listen()
+    does that.
 
     What you write in a subclass:
 
@@ -97,9 +97,9 @@ class AlertStream(abc.ABC):
     What the code that runs a stream calls (the readstreams command):
 
     * The constructor, with the topic handlers and the options.
-    * listen(), in a thread of its own. When listen() raises, or returns although no stop
-      was requested, it is called again after a delay. listen() therefore does not reconnect
-      after a failure.
+    * listen(), once, in a thread of its own. When listen() raises, or returns although no
+      stop was requested, the stream has ended: readstreams reports the error and does not
+      call listen() again. A person starts the stream again.
     * request_stop(), from another thread, to make listen() return. An instance that was
       stopped is not started again; a new instance is created.
     """
@@ -109,9 +109,6 @@ class AlertStream(abc.ABC):
 
     # in your subclass, specify a unique (across configured streams) name for your stream
     STREAM_NAME: ClassVar[str]
-
-    # wait this long to restart your listen() method if it returns or raises
-    RESTART_DELAY_SECONDS: ClassVar[float] = 30.0
 
     # in your subclass, optionally specify the topics that are mapped to the log_alert handler
     # when the stream's AlertStreamState record is created
@@ -167,11 +164,20 @@ class AlertStream(abc.ABC):
 
                self.dispatch_alert(topic, raw_alert, metadata=metadata)  # Hopskotch example
 
-        This method is allowed to raise (the broker closed the connection, the credentials
-        were refused, an alert could not be decoded). The code that called listen() logs the
-        exception and calls listen() again after a delay, so an implementation should NOT
-        contain its own loop that reconnects. A handler that raises does not end listen():
-        dispatch_alert() catches and logs that exception.
+        listen() is called once. When it raises, readstreams logs the exception, reports the
+        stream as ``error``, and does not call listen() again: the stream has ended until a
+        person starts it again. So an implementation should:
+
+          - Raise for a failure that a person has to deal with (the credentials were refused,
+            a topic does not exist).
+          - Not raise for a failure that ends by itself (the network was interrupted). A
+            client library that is built on librdkafka (confluent-kafka, gcn-kafka,
+            hop-client) connects to the broker again by itself. Where your client library
+            does not, catch its exception and connect again inside listen(), after a wait
+            with self.wait_for_stop().
+
+        A handler that raises does not end listen(): dispatch_alert() catches and logs that
+        exception.
         """
         pass  # implement me in your subclass
 

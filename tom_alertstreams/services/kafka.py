@@ -89,7 +89,7 @@ def get_kafka_consumer_configuration_of_stream(stream_class_path: str) -> dict[s
 
     Raises:
         ValueError: If ALERT_STREAMS has no such entry, or if the configuration has no ``group.id``.
-        RuntimeError: If ``readstreams`` is listening to the stream.
+        RuntimeError: If the status of the stream is ``listening`` or ``error``.
         NotImplementedError: If the stream class supplies no Kafka configuration.
     """
     # 1. The OPTIONS of the stream's ALERT_STREAMS entry. ValueError when there is no such entry.
@@ -97,7 +97,8 @@ def get_kafka_consumer_configuration_of_stream(stream_class_path: str) -> dict[s
 
     # 2. Refuse while a running readstreams has a thread for the stream. A Hopskotch stream that
     # is connected writes its own position over a changed offset, and GCN's broker refuses a
-    # change while a stream is connected.
+    # change while a stream is connected. A stream with the status "error" is not connected. It
+    # is refused too, so that there is one rule: a stream is stopped before its offsets are changed.
     alert_stream_state = AlertStreamState.objects.filter(stream_class_path=stream_class_path).first()
     statuses_of_a_stream_with_a_thread = (
         AlertStreamState.ReportedStatus.LISTENING, AlertStreamState.ReportedStatus.ERROR,
@@ -108,9 +109,9 @@ def get_kafka_consumer_configuration_of_stream(stream_class_path: str) -> dict[s
         and alert_stream_state.reported_status in statuses_of_a_stream_with_a_thread
     ):
         raise RuntimeError(
-            f'readstreams is listening to {stream_class_path}. Set the stream inactive in the Django admin '
-            f'and wait until "readstreams list" prints the status "stopped", or stop readstreams. '
-            f'Then run the command again.'
+            f'The status of {stream_class_path} is "{alert_stream_state.reported_status}". Set the stream '
+            f'inactive in the Django admin and wait until "readstreams list" prints the status "stopped", '
+            f'or stop readstreams. Then run the command again.'
         )
 
     # 3. The configuration of the stream. The stream is created only to ask for it; its listen()
