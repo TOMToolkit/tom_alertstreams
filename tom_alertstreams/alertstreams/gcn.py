@@ -7,7 +7,8 @@ The class needs the gcn-kafka client library, which is installed with the ``gcn`
 from __future__ import annotations
 
 import logging
-from typing import Any
+import threading
+from typing import Any, ClassVar
 
 from confluent_kafka import KafkaError, KafkaException
 from gcn_kafka import Consumer
@@ -59,6 +60,9 @@ class GCNKafkaAlertStream(AlertStream):
     DEFAULT_TOPICS = ('gcn.heartbeat',)
     config: GCNConfig  # specify type of this base class property in this subclass
 
+    # listen() waits this long, at most, for its consumer to close.
+    CLOSE_TIMEOUT_SECONDS: ClassVar[float] = 30.0
+
     def get_available_topics(self) -> list[str]:
         """Ask GCN for its topics."""
         # create a consumer for the purpose of listing the available topic
@@ -90,6 +94,9 @@ class GCNKafkaAlertStream(AlertStream):
 
     def listen(self) -> None:
         """Connect to GCN once and receive alerts until a stop is requested.
+
+        After a stop request or an error, listen() ends within ``CLOSE_TIMEOUT_SECONDS``, also
+        when the close() of its consumer does not return.
 
         Raises:
             confluent_kafka.KafkaException: If GCN's token server answers a request for a token
@@ -145,5 +152,17 @@ class GCNKafkaAlertStream(AlertStream):
                     # The handlers get the alert's bytes, and the Message as a keyword argument.
                     self.dispatch_alert(message.topic(), message.value(), message=message)
         finally:
-            # A consumer that is closed leaves its consumer group at once.
-            gcn_consumer.close()
+            # A consumer that is closed leaves its consumer group at once. close() has no timeout
+            # argument, and on 2026-12-08 the close() of a GCN consumer did not return: its stream
+            # was reported as "listening" for a day, and Ctrl-C did not end readstreams. So close()
+            # is called in another thread, and listen() waits a limited time for that thread.
+            # daemon=True: a close() that does not return does not keep the process running.
+            close_thread = threading.Thread(target=gcn_consumer.close, daemon=True)
+            close_thread.start()
+            close_thread.join(timeout=self.CLOSE_TIMEOUT_SECONDS)
+            if close_thread.is_alive():
+                logger.warning(
+                    f'GCNKafkaAlertStream: close() of the consumer has not returned after '
+                    f'{self.CLOSE_TIMEOUT_SECONDS:g} seconds. listen() ends without it; the unclosed '
+                    f'consumer stays in the process until readstreams ends.'
+                )

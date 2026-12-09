@@ -6,6 +6,7 @@ gcn-kafka client library to be installed (the ``gcn`` extra), because the module
 from __future__ import annotations
 
 import logging
+import threading
 from unittest.mock import ANY, Mock, patch
 
 from confluent_kafka import KafkaError, KafkaException
@@ -196,3 +197,36 @@ class GCNKafkaAlertStreamListenTest(SimpleTestCase):
             self.alert_stream.listen()
 
         self.gcn_consumer_mock.close.assert_called_once_with()
+
+    def make_close_not_return(self) -> None:
+        """Make the consumer's close() wait until the test has ended, and make listen() wait 0.05 s for it."""
+        test_has_ended = threading.Event()
+        self.addCleanup(test_has_ended.set)  # ends the thread in which listen() called close()
+
+        def close() -> None:
+            # The timeout ends a test of a listen() that waits for close() without a limit.
+            test_has_ended.wait(timeout=5.0)
+
+        self.gcn_consumer_mock.close.side_effect = close
+
+        close_timeout_patcher = patch.object(GCNKafkaAlertStream, 'CLOSE_TIMEOUT_SECONDS', 0.05)
+        close_timeout_patcher.start()
+        self.addCleanup(close_timeout_patcher.stop)
+
+    def test_error_of_consume_is_raised_when_close_does_not_return(self) -> None:
+        self.make_close_not_return()
+        self.gcn_consumer_mock.consume.side_effect = RuntimeError('the connection was lost')
+
+        with self.assertLogs(GCN_MODULE, level='WARNING') as captured_logs, self.assertRaises(RuntimeError):
+            self.alert_stream.listen()
+
+        self.assertIn('close() of the consumer has not returned after 0.05 seconds', captured_logs.output[0])
+
+    def test_listen_returns_after_a_stop_request_when_close_does_not_return(self) -> None:
+        self.make_close_not_return()
+        self.make_consume_return_once([])
+
+        with self.assertLogs(GCN_MODULE, level='WARNING') as captured_logs:
+            self.alert_stream.listen()
+
+        self.assertIn('close() of the consumer has not returned after 0.05 seconds', captured_logs.output[0])
