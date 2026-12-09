@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 from unittest.mock import Mock, patch
 
+from confluent_kafka import KafkaError, KafkaException
 from hop.io import StartPosition
 from pydantic import ValidationError
 
@@ -243,12 +244,16 @@ class HopskotchListenTest(HopskotchTestCase):
         self.assertTrue(self.alert_stream.stop_requested)
         self.hop_consumer_mock.stop.assert_called_once_with()
 
-    def test_listen_returns_when_the_broker_has_a_new_topic_that_matches_a_pattern(self) -> None:
+    def test_listen_connects_again_when_the_broker_has_a_new_topic_that_matches_a_pattern(self) -> None:
         alert_stream = HopskotchAlertStream(topic_handlers={'hermes.*': [log_alert]}, **HOPSKOTCH_OPTIONS)
-        # Two alerts are ready to be read. The second is not read, because listen() returns
-        # after the first: the check interval is over at once, and the broker has a new topic.
-        alerts_with_metadata = [(Mock(), Mock(topic='hermes.test')), (Mock(), Mock(topic='hermes.test'))]
-        self.hop_consumer_mock.read.return_value = iter(alerts_with_metadata)
+        # The first consumer has two alerts ready. The second alert is not read: after the first,
+        # the check interval is over at once, and the broker has a new topic. The second consumer
+        # has no alert, as a consumer that request_stop() stopped.
+        self.hop_consumer_mock.read.side_effect = [
+            iter([(Mock(), Mock(topic='hermes.test')), (Mock(), Mock(topic='hermes.test'))]),
+            iter([]),
+        ]
+        # The broker is asked twice: when listen() starts, and in the check after the first alert.
         self.list_topics_mock.side_effect = [
             dict.fromkeys(['hermes.test']),
             dict.fromkeys(['hermes.test', 'hermes.new_topic']),
@@ -259,4 +264,30 @@ class HopskotchListenTest(HopskotchTestCase):
             alert_stream.listen()
 
         self.assertEqual(dispatch_alert_mock.call_count, 1)
-        self.hop_consumer_mock.close.assert_called_once_with()
+        self.assertEqual(
+            [open_call.args[0] for open_call in self.stream_class_mock.return_value.open.call_args_list],
+            ['kafka://kafka.scimma.org/hermes.test', 'kafka://kafka.scimma.org/hermes.test,hermes.new_topic'],
+        )
+        self.assertEqual(self.hop_consumer_mock.close.call_count, 2)  # each of the two consumers was closed
+
+    def test_request_for_the_topics_that_fails_while_listening_is_logged_and_listen_goes_on(self) -> None:
+        alert_stream = HopskotchAlertStream(topic_handlers={'hermes.*': [log_alert]}, **HOPSKOTCH_OPTIONS)
+        self.hop_consumer_mock.read.return_value = iter(
+            [(Mock(), Mock(topic='hermes.test')), (Mock(), Mock(topic='hermes.test'))]
+        )
+        # The broker is asked when listen() starts and after each of the two alerts. It does not
+        # answer the second request.
+        self.list_topics_mock.side_effect = [
+            dict.fromkeys(['hermes.test']),
+            KafkaException(KafkaError(KafkaError._TRANSPORT, 'Failed to get metadata: Broker transport failure')),
+            dict.fromkeys(['hermes.test']),
+        ]
+
+        with patch.object(alert_stream, 'TOPIC_CHECK_INTERVAL_SECONDS', 0.0), \
+                patch.object(alert_stream, 'dispatch_alert') as dispatch_alert_mock, \
+                self.assertLogs(HOPSKOTCH_MODULE, level='WARNING') as captured_logs:
+            alert_stream.listen()
+
+        self.assertIn('the topics of the broker could not be fetched', captured_logs.output[0])
+        self.assertEqual(dispatch_alert_mock.call_count, 2)  # the second alert was read after the failed request
+        self.stream_class_mock.return_value.open.assert_called_once()  # with the same consumer

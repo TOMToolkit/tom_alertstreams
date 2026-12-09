@@ -12,6 +12,7 @@ import time
 from typing import Any, ClassVar, Literal
 from urllib.parse import urlsplit
 
+from confluent_kafka import KafkaException
 from hop import Stream
 from hop.auth import Auth
 from hop.io import Consumer, StartPosition, list_topics
@@ -73,9 +74,7 @@ class HopskotchAlertStream(AlertStream):
     DEFAULT_TOPICS = ('sys.heartbeat',)
     config: HopskotchConfig  # specify type of this base class property in this subclass
 
-    # listen() waits at least this long between two checks of whether the broker has a new topic
-    # that matches a pattern.
-    TOPIC_CHECK_INTERVAL_SECONDS: ClassVar[float] = 300.0
+    TOPIC_CHECK_INTERVAL_SECONDS: ClassVar[float] = 3600.0
 
     # The open hop consumer while listen() runs. request_stop() calls its stop().
     _hop_consumer: Consumer | None = None
@@ -126,7 +125,7 @@ class HopskotchAlertStream(AlertStream):
         return list(dict.fromkeys(exact_names + topics_with_handlers))
 
     def request_stop(self) -> None:
-        """Ask this stream to stop listening. This can be called from any thread.
+        """Ask this stream to stop listening.
 
         The hop consumer's read() does not return while no alert arrives, so listen() cannot check
         stop_requested between alerts. This method therefore also calls stop() on the open
@@ -137,45 +136,66 @@ class HopskotchAlertStream(AlertStream):
             self._hop_consumer.stop()
 
     def listen(self) -> None:
-        """Connect to Hopskotch once and receive alerts until a stop is requested.
+        """Connect to Hopskotch and receive alerts until a stop is requested.
 
-        listen() also returns when the topics to subscribe to have changed (the broker has a new
-        topic that matches a pattern). The code that called listen() then calls it again, and it
-        subscribes to the new topics.
+        While listen() runs, the broker can get a new topic that matches a pattern. listen()
+        checks for that every ``TOPIC_CHECK_INTERVAL_SECONDS``. When the topics to subscribe to
+        have changed, it closes its consumer and opens one for the new topics.
 
         Raises:
             ValueError: If there is no topic to subscribe to.
         """
         subscribed_topics = self.get_subscription_topics()
-        if not subscribed_topics:
-            # hop-client raises a ValueError for this case too. This message says what to do.
-            raise ValueError(
-                f'HopskotchAlertStream has no topic to subscribe to. The topics of its topic-handler '
-                f'mappings are {list(self.alert_handlers)}, and the broker has no topic that matches. '
-                f'Assign a topic to a handler for this stream in the Django admin.'
+
+        # Each pass of this loop is one connection to the broker, for one list of topics.
+        while True:
+            if not subscribed_topics:
+                # hop-client raises a ValueError for this case too. This message says what to do.
+                raise ValueError(
+                    f'HopskotchAlertStream has no topic to subscribe to. The topics of its topic-handler '
+                    f'mappings are {list(self.alert_handlers)}, and the broker has no topic that matches. '
+                    f'Assign a topic to a handler for this stream in the Django admin.'
+                )
+
+            # hop-client takes the topics from the URL: kafka://kafka.scimma.org/topic1,topic2
+            stream_url = f'{self.config.URL.rstrip("/")}/{",".join(subscribed_topics)}'
+            hop_stream = Stream(
+                auth=Auth(self.config.USERNAME, self.config.PASSWORD),
+                start_at=StartPosition[self.config.START_POSITION],
             )
+            next_topic_check_time = time.monotonic() + self.TOPIC_CHECK_INTERVAL_SECONDS
+            changed_topics: list[str] | None = None  # the new list, when a check finds that the topics have changed
 
-        # hop-client takes the topics from the URL: kafka://kafka.scimma.org/topic1,topic2
-        stream_url = f'{self.config.URL.rstrip("/")}/{",".join(subscribed_topics)}'
-        hop_stream = Stream(
-            auth=Auth(self.config.USERNAME, self.config.PASSWORD),
-            start_at=StartPosition[self.config.START_POSITION],
-        )
-        next_topic_check_time = time.monotonic() + self.TOPIC_CHECK_INTERVAL_SECONDS
+            self._hop_consumer = hop_stream.open(stream_url, 'r', group_id=self.config.GROUP_ID)
+            try:
+                # read() yields each alert with its metadata
+                for alert, metadata in self._hop_consumer.read(metadata=True):
+                    self.dispatch_alert(metadata.topic, alert, metadata=metadata)
 
-        self._hop_consumer = hop_stream.open(stream_url, 'r', group_id=self.config.GROUP_ID)
-        try:
-            # read() yields each alert with its metadata. It ends when request_stop() calls stop().
-            for alert, metadata in self._hop_consumer.read(metadata=True):
-                self.dispatch_alert(metadata.topic, alert, metadata=metadata)
+                    # The check for new topics is made when an alert arrives and the interval is over.
+                    if time.monotonic() >= next_topic_check_time:
+                        next_topic_check_time = time.monotonic() + self.TOPIC_CHECK_INTERVAL_SECONDS
+                        try:
+                            topics_of_this_check = self.get_subscription_topics()
+                        except KafkaException as error:
+                            # The broker did not answer the request for its topics. listen() goes
+                            # on with the topics it has, and asks again after the interval.
+                            logger.warning(
+                                f'HopskotchAlertStream: the topics of the broker could not be fetched '
+                                f'({type(error).__name__}: {error}).'
+                            )
+                            continue
+                        if set(topics_of_this_check) != set(subscribed_topics):
+                            changed_topics = topics_of_this_check
+                            break
+            finally:
+                self._hop_consumer.close()
+                self._hop_consumer = None
 
-                # The check for new topics is made when an alert arrives and the interval is over.
-                if time.monotonic() >= next_topic_check_time:
-                    next_topic_check_time = time.monotonic() + self.TOPIC_CHECK_INTERVAL_SECONDS
-                    if set(self.get_subscription_topics()) != set(subscribed_topics):
-                        logger.info('HopskotchAlertStream: the topics to subscribe to have changed; listen() returns.')
-                        return
-        finally:
-            # A consumer that is closed leaves its consumer group at once.
-            self._hop_consumer.close()
-            self._hop_consumer = None
+            # No changed topics: read() ended, because request_stop() stopped the consumer.
+            if changed_topics is None:
+                return
+            logger.info(
+                f'HopskotchAlertStream: the available topics have changed: {changed_topics}.'
+            )
+            subscribed_topics = changed_topics
