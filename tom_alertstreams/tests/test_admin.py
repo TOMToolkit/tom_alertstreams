@@ -7,6 +7,7 @@ from __future__ import annotations
 import datetime
 import logging
 
+from django.conf import settings
 from django.contrib import admin
 from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings
@@ -88,6 +89,20 @@ class AlertStreamStateAdminTest(TestCase):
         self.assertContains(response, f'These ALERT_STREAMS entries have no record yet: {HOPSKOTCH_CLASS_PATH}.')
         self.assertContains(response, GCN_CLASS_PATH)
         self.assertContains(response, RENAMED_CLASS_PATH)
+
+    @override_settings()
+    def test_list_is_shown_when_the_settings_have_no_alert_streams(self) -> None:
+        del settings.ALERT_STREAMS  # inside override_settings(), this makes the setting absent
+
+        response = self.client.get(self.list_url)
+
+        self.assertContains(response, GCN_CLASS_PATH)  # the record of GCN, although no entry is left
+
+    @override_settings(ALERT_STREAMS=[{'NAME': GCN_CLASS_PATH}])  # the key that tom_alertstreams 1.x read
+    def test_list_is_shown_when_an_entry_has_no_stream_class_path(self) -> None:
+        response = self.client.get(self.list_url)
+
+        self.assertContains(response, GCN_CLASS_PATH)
 
     def test_record_cannot_be_added(self) -> None:
         response = self.client.get(reverse('admin:tom_alertstreams_alertstreamstate_add'))
@@ -199,6 +214,15 @@ class TopicHandlerMappingInlineTest(TestCase):
         self.assertEqual(
             list(self.gcn_stream_state.topic_handler_mappings.values_list('topic', 'handler')),
             [('gcn.heartbeat', LOG_ALERT_PATH), ('gcn.circulars', LOG_ALERT_PATH)],
+        )
+
+    def test_page_that_follows_a_save_tells_the_user_to_reload_it_for_the_new_status(self) -> None:
+        response = self.client.post(self.stream_page_url, self.get_post_data_of_stream_page(), follow=True)
+
+        self.assertContains(
+            response,
+            f'A running readstreams applies the change to {GCN_CLASS_PATH} within a few seconds. '
+            f'Reload this page to see the new status.',
         )
 
     def test_new_mapping_to_a_handler_that_is_not_registered_is_refused(self) -> None:

@@ -16,8 +16,15 @@ logger = logging.getLogger(__name__)
 
 
 def get_stream_class_paths() -> list[str]:
-    """Return the STREAM_CLASS_PATH of each ALERT_STREAMS entry, in the order of the setting."""
-    return [alert_streams_entry['STREAM_CLASS_PATH'] for alert_streams_entry in settings.ALERT_STREAMS]
+    """Return the STREAM_CLASS_PATH of each ALERT_STREAMS entry that has one, in the order of the setting."""
+    # The Django admin calls this function also when the settings have no ALERT_STREAMS, and when
+    # an entry has no STREAM_CLASS_PATH (an entry of tom_alertstreams 1.x has the key NAME).
+    # "readstreams check" reports both as errors; the admin shows its page.
+    return [
+        alert_streams_entry['STREAM_CLASS_PATH']
+        for alert_streams_entry in getattr(settings, 'ALERT_STREAMS', [])
+        if 'STREAM_CLASS_PATH' in alert_streams_entry
+    ]
 
 
 def get_options_of_stream(stream_class_path: str) -> dict[str, Any]:

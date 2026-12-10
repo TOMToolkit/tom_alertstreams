@@ -89,6 +89,16 @@ class ReadstreamsListTest(TestCase):
 
         self.assertIn('    status: no report (readstreams has not reported)\n', self.printed_text.getvalue())
 
+    @override_settings(ALERT_STREAMS=[{'NAME': GCN_CLASS_PATH}])  # the key that tom_alertstreams 1.x read
+    def test_line_names_readstreams_check_when_no_entry_has_a_stream_class_path(self) -> None:
+        call_command('readstreams', 'list', stdout=self.printed_text)
+
+        self.assertEqual(
+            self.printed_text.getvalue(),
+            'The settings have no ALERT_STREAMS entry with a STREAM_CLASS_PATH. '
+            '"readstreams check" checks the alert stream configuration.\n',
+        )
+
     @override_settings(ALERT_STREAMS=[GCN_ENTRY, HOPSKOTCH_ENTRY])
     def test_entry_with_no_record_and_record_with_no_entry_are_listed_after_the_streams(self) -> None:
         # GCN has an entry and no record. my_tom...MyAlertStream has a record and no entry.

@@ -141,6 +141,22 @@ class AlertStreamStateAdmin(admin.ModelAdmin):
             return False
         return super().has_delete_permission(request, obj)
 
+    # ----- the message after a save -----
+
+    def save_model(self, request: HttpRequest, obj: AlertStreamState, form: forms.ModelForm, change: bool) -> None:
+        """Save the record, and tell the user that the page does not show the new status yet.
+
+        The admin calls this for each record that a save of the list changed, and for a save of
+        the page of one record (also when only the mappings on that page were changed).
+        """
+        super().save_model(request, obj, form, change)
+        self.message_user(
+            request,
+            f'A running readstreams applies the change to {obj.stream_class_path} within a few seconds. '
+            f'Reload this page to see the new status.',
+            level=messages.INFO,
+        )
+
     # ----- the notice above the list -----
 
     def changelist_view(self, request: HttpRequest, extra_context: dict[str, Any] | None = None) -> HttpResponse:

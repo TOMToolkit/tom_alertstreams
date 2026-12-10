@@ -86,9 +86,15 @@ class Command(BaseCommand):
 
     def print_alert_stream_states(self) -> None:
         """Print, for each ALERT_STREAMS entry, what its AlertStreamState record says about the stream."""
-        stream_class_paths = [
-            alert_streams_entry['STREAM_CLASS_PATH'] for alert_streams_entry in settings.ALERT_STREAMS
-        ]
+        stream_class_paths = get_stream_class_paths()
+        if not stream_class_paths:
+            # The setting is missing or empty, or its entries have another key (tom_alertstreams 1.x
+            # read NAME). Without this line the command would print nothing.
+            self.stdout.write(
+                'The settings have no ALERT_STREAMS entry with a STREAM_CLASS_PATH. '
+                '"readstreams check" checks the alert stream configuration.'
+            )
+
         alert_stream_states = {
             alert_stream_state.stream_class_path: alert_stream_state
             for alert_stream_state in AlertStreamState.objects.prefetch_related('topic_handler_mappings')
