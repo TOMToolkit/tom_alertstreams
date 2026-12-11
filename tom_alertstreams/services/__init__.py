@@ -1,6 +1,7 @@
 """The operations of tom_alertstreams that a management command or another app calls:
 
-- ``alert_stream_states`` -- creates the AlertStreamState record of each ALERT_STREAMS entry.
+- ``alert_stream_states`` -- creates the AlertStreamState record of each ALERT_STREAMS entry, and
+  changes whether a stream is active.
 - ``alert_stream_threads`` -- starts and stops the thread in which each stream listens, and writes
   the status of each stream to its AlertStreamState record.
 - ``configuration_checks`` -- finds the problems in ALERT_STREAMS and in the AlertStreamState records.

@@ -110,8 +110,8 @@ def get_kafka_consumer_configuration_of_stream(stream_class_path: str) -> dict[s
     ):
         raise RuntimeError(
             f'The status of {stream_class_path} is "{alert_stream_state.reported_status}". Set the stream '
-            f'inactive in the Django admin and wait until "readstreams list" prints the status "stopped", '
-            f'or stop readstreams. Then run the command again.'
+            f'inactive (in the Django admin, or with "readstreams set-inactive") and wait until "readstreams list" '
+            f'prints the status "stopped", or stop readstreams. Then run the command again.'
         )
 
     # 3. The configuration of the stream. The stream is created only to ask for it; its listen()

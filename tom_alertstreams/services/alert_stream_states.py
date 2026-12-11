@@ -1,4 +1,4 @@
-"""The relation of the AlertStreamState records (tom_alertstreams/models.py) to the ALERT_STREAMS setting."""
+"""Functions that read the ALERT_STREAMS setting, and that create and change the AlertStreamState records."""
 from __future__ import annotations
 
 import logging
@@ -73,4 +73,23 @@ def create_missing_alert_stream_states() -> None:
         logger.info(
             f'Created the AlertStreamState record of {stream_class_path}, with a mapping to log_alert '
             f'for each of its default topics: {list(default_topics)}.'
+        )
+
+
+def set_stream_active(stream_class_path: str, active: bool) -> None:
+    """Set whether readstreams listens to the stream of one AlertStreamState record.
+
+    A readstreams that is running applies the change within a few seconds.
+
+    Raises:
+        ValueError: If no record has the given stream_class_path.
+    """
+    number_of_changed_records = AlertStreamState.objects.filter(stream_class_path=stream_class_path).update(
+        active=active
+    )
+    if number_of_changed_records == 0:
+        raise ValueError(
+            f'No AlertStreamState record has the stream class path {stream_class_path!r}. "readstreams list" prints '
+            f'the stream class path of each record. readstreams creates the record of an ALERT_STREAMS entry when '
+            f'it starts.'
         )

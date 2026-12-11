@@ -11,7 +11,11 @@ from django.db import close_old_connections
 from django.utils import timezone
 
 from tom_alertstreams.models import AlertStreamState
-from tom_alertstreams.services.alert_stream_states import create_missing_alert_stream_states, get_stream_class_paths
+from tom_alertstreams.services.alert_stream_states import (
+    create_missing_alert_stream_states,
+    get_stream_class_paths,
+    set_stream_active,
+)
 from tom_alertstreams.services.alert_stream_threads import (
     AlertStreamThread,
     invalidate_reported_statuses,
@@ -66,6 +70,22 @@ class Command(BaseCommand):
         )
         set_offset_parser.add_argument(
             '--no-input', action='store_false', dest='interactive', help='Do not ask for confirmation.'
+        )
+        set_active_parser = subcommand_parsers.add_parser(
+            'set-active',
+            help='Set one alert stream active, then exit. A readstreams that is running applies the change '
+                 'within a few seconds.',
+        )
+        set_active_parser.add_argument(
+            'stream_class_path', help='The STREAM_CLASS_PATH of the stream, as "readstreams list" prints it.'
+        )
+        set_inactive_parser = subcommand_parsers.add_parser(
+            'set-inactive',
+            help='Set one alert stream inactive, then exit. A readstreams that is running applies the change '
+                 'within a few seconds.',
+        )
+        set_inactive_parser.add_argument(
+            'stream_class_path', help='The STREAM_CLASS_PATH of the stream, as "readstreams list" prints it.'
         )
 
     def print_configuration_problems(self) -> None:
@@ -234,6 +254,17 @@ class Command(BaseCommand):
                 # library raises for an answer of the broker. NotImplementedError (a stream class
                 # with no Kafka configuration) is a RuntimeError.
                 raise CommandError(str(error)) from error
+            return
+        if options['subcommand'] in ('set-active', 'set-inactive'):
+            active = options['subcommand'] == 'set-active'
+            try:
+                set_stream_active(options['stream_class_path'], active)
+            except ValueError as error:  # no record has that stream class path
+                raise CommandError(str(error)) from error
+            self.stdout.write(
+                f'{options["stream_class_path"]} is set {"active" if active else "inactive"}. A running readstreams '
+                f'applies the change within a few seconds; "readstreams list" prints the new status.'
+            )
             return
 
         # 2. No sub-command: listen to the streams until Ctrl-C or SIGTERM.

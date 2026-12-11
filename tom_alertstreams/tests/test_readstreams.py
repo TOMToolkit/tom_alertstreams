@@ -1,4 +1,4 @@
-"""Tests for the ``list`` sub-command of ``readstreams``.
+"""Tests for the ``list``, ``set-active`` and ``set-inactive`` sub-commands of ``readstreams``.
 
 The tests of ``readstreams check`` are in test_configuration_checks.py, the tests of
 ``readstreams refresh-topics`` and ``readstreams set-offset`` are in test_kafka.py, and the tests
@@ -11,6 +11,7 @@ import io
 import logging
 
 from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.test import TestCase, override_settings
 from django.utils import timezone
 
@@ -118,4 +119,35 @@ class ReadstreamsListTest(TestCase):
             f'\n'
             f'State records with no ALERT_STREAMS entry (readstreams does not read them):\n'
             f'    my_tom.alertstreams.MyAlertStream\n',
+        )
+
+
+class ReadstreamsSetActiveAndSetInactiveTest(TestCase):
+    """``readstreams set-active`` and ``readstreams set-inactive`` change ``active`` in the record of one stream."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.printed_text = io.StringIO()  # what the command prints
+
+    def test_set_inactive_and_set_active_change_the_record_of_the_named_stream_only(self) -> None:
+        AlertStreamState.objects.create(stream_class_path=GCN_CLASS_PATH)
+        AlertStreamState.objects.create(stream_class_path=HOPSKOTCH_CLASS_PATH)
+
+        call_command('readstreams', 'set-inactive', GCN_CLASS_PATH, stdout=self.printed_text)
+
+        self.assertFalse(AlertStreamState.objects.get(stream_class_path=GCN_CLASS_PATH).active)
+        self.assertTrue(AlertStreamState.objects.get(stream_class_path=HOPSKOTCH_CLASS_PATH).active)
+        self.assertIn(f'{GCN_CLASS_PATH} is set inactive.', self.printed_text.getvalue())
+
+        call_command('readstreams', 'set-active', GCN_CLASS_PATH, stdout=self.printed_text)
+
+        self.assertTrue(AlertStreamState.objects.get(stream_class_path=GCN_CLASS_PATH).active)
+        self.assertIn(f'{GCN_CLASS_PATH} is set active.', self.printed_text.getvalue())
+
+    def test_stream_class_path_with_no_record_is_refused(self) -> None:
+        with self.assertRaises(CommandError) as raised:  # from the ValueError of set_stream_active()
+            call_command('readstreams', 'set-inactive', GCN_CLASS_PATH, stdout=self.printed_text)
+
+        self.assertIn(
+            f'No AlertStreamState record has the stream class path {GCN_CLASS_PATH!r}', str(raised.exception)
         )
