@@ -3,8 +3,9 @@
 They are ``list``, ``set-active``, ``set-inactive``, ``add-mapping`` and ``delete-mapping``.
 
 The tests of ``readstreams check`` are in test_configuration_checks.py, the tests of
-``readstreams refresh-topics`` and ``readstreams set-offset`` are in test_kafka.py, and the tests
-of ``readstreams`` with no sub-command are in test_alert_stream_threads.py.
+``readstreams refresh-topics``, ``readstreams set-offset`` and ``readstreams list --offsets`` are
+in test_kafka.py, and the tests of ``readstreams`` with no sub-command are in
+test_alert_stream_threads.py.
 """
 from __future__ import annotations
 

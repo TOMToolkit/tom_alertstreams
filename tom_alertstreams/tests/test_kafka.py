@@ -1,4 +1,6 @@
-"""Tests for tom_alertstreams/services/kafka.py, ``readstreams refresh-topics`` and ``readstreams set-offset``.
+"""Tests for tom_alertstreams/services/kafka.py and the ``readstreams`` sub-commands that ask a broker.
+
+The sub-commands are ``refresh-topics``, ``set-offset`` and ``list --offsets``.
 
 The GCN stream class is the one that lists topics in these tests. ``gcn_kafka.Consumer`` is replaced
 by a mock, so no test connects to GCN.
@@ -21,9 +23,10 @@ from django.core.management.base import CommandError
 from django.test import SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 
-from tom_alertstreams.models import AlertStreamState
+from tom_alertstreams.models import AlertStreamState, TopicHandlerMapping
 from tom_alertstreams.services.kafka import (
     ConsumerGroupOffsets,
+    get_kafka_consumer_configuration_for_offset_change,
     get_kafka_consumer_configuration_of_stream,
     write_available_topics,
 )
@@ -37,6 +40,7 @@ GCN_MODULE = 'tom_alertstreams.alertstreams.gcn'  # the first part of the patch 
 GCN_CLASS_PATH = 'tom_alertstreams.alertstreams.gcn.GCNKafkaAlertStream'
 # FakeAlertStream overrides neither get_available_topics() nor get_kafka_consumer_configuration().
 FAKE_CLASS_PATH = 'tom_alertstreams.tests.tests.FakeAlertStream'
+LOG_ALERT_PATH = 'tom_alertstreams.alert_handlers.log_alert'
 
 GCN_ENTRY = {
     'STREAM_CLASS_PATH': GCN_CLASS_PATH,
@@ -221,7 +225,11 @@ def partitions_and_offsets(topic_partitions: list[TopicPartition]) -> list[tuple
 
 @override_settings(ALERT_STREAMS=[GCN_ENTRY_WITH_GROUP_ID, FAKE_ENTRY])
 class GetKafkaConsumerConfigurationOfStreamTest(TestCase):
-    """The configuration is returned only for a stream whose stored offsets can be changed."""
+    """The configuration is returned at any time to read the offsets, and to change them only for a stopped stream.
+
+    get_kafka_consumer_configuration_of_stream() is for reading the stored offsets, and
+    get_kafka_consumer_configuration_for_offset_change() is for changing them.
+    """
 
     def test_configuration_of_the_stream_of_the_entry_is_returned(self) -> None:
         kafka_consumer_configuration = get_kafka_consumer_configuration_of_stream(GCN_CLASS_PATH)
@@ -241,7 +249,7 @@ class GetKafkaConsumerConfigurationOfStreamTest(TestCase):
                 alert_stream_state = create_alert_stream_state(reported_status, report_is_valid=True)
 
                 with self.assertRaises(RuntimeError) as raised:
-                    get_kafka_consumer_configuration_of_stream(GCN_CLASS_PATH)
+                    get_kafka_consumer_configuration_for_offset_change(GCN_CLASS_PATH)
 
                 self.assertIn(
                     f'The status of {GCN_CLASS_PATH} is "{reported_status.value}"', str(raised.exception)
@@ -258,10 +266,17 @@ class GetKafkaConsumerConfigurationOfStreamTest(TestCase):
             with self.subTest(reported_status=reported_status, report_is_valid=report_is_valid):
                 alert_stream_state = create_alert_stream_state(reported_status, report_is_valid)
 
-                kafka_consumer_configuration = get_kafka_consumer_configuration_of_stream(GCN_CLASS_PATH)
+                kafka_consumer_configuration = get_kafka_consumer_configuration_for_offset_change(GCN_CLASS_PATH)
 
                 self.assertEqual(kafka_consumer_configuration['group.id'], GROUP_ID)
                 alert_stream_state.delete()
+
+    def test_configuration_to_read_the_offsets_is_returned_for_a_stream_that_readstreams_listens_to(self) -> None:
+        create_alert_stream_state(AlertStreamState.ReportedStatus.LISTENING, report_is_valid=True)
+
+        kafka_consumer_configuration = get_kafka_consumer_configuration_of_stream(GCN_CLASS_PATH)
+
+        self.assertEqual(kafka_consumer_configuration['group.id'], GROUP_ID)
 
     def test_stream_class_that_supplies_no_kafka_configuration_is_refused(self) -> None:
         with self.assertRaises(NotImplementedError) as raised:
@@ -491,3 +506,99 @@ class ReadstreamsSetOffsetTest(TestCase):
             )
 
         self.assertIn('Failed to get metadata: Local: Broker transport failure', str(raised.exception))
+
+
+@override_settings(ALERT_STREAMS=[GCN_ENTRY_WITH_GROUP_ID, FAKE_ENTRY])
+class ReadstreamsListOffsetsTest(TestCase):
+    """``readstreams list --offsets`` also prints the offsets of each topic in the mappings of a stream."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        admin_client_class_patcher = patch(f'{KAFKA_MODULE}.AdminClient')
+        self.admin_client_class_mock = admin_client_class_patcher.start()
+        self.addCleanup(admin_client_class_patcher.stop)
+        self.admin_client_mock = self.admin_client_class_mock.return_value
+
+        self.printed_text = io.StringIO()  # what the command prints
+
+        # readstreams listens to the GCN stream. Its offsets can be read then, although not changed.
+        self.gcn_stream_state = create_alert_stream_state(
+            AlertStreamState.ReportedStatus.LISTENING, report_is_valid=True
+        )
+
+    def create_mapping_to_log_alert(self, alert_stream_state: AlertStreamState, topic: str) -> None:
+        TopicHandlerMapping.objects.create(stream_state=alert_stream_state, topic=topic, handler=LOG_ALERT_PATH)
+
+    def test_stored_and_latest_offset_of_each_partition_are_printed_after_the_mappings(self) -> None:
+        self.create_mapping_to_log_alert(self.gcn_stream_state, 'gcn.heartbeat')
+        make_admin_client_answer(
+            self.admin_client_mock, 'gcn.heartbeat',
+            stored_offsets={0: 500, 1: -1001},  # -1001: the broker stores no offset for partition 1
+            offsets_of_position={0: 900, 1: 30},
+        )
+
+        call_command('readstreams', 'list', '--offsets', stdout=self.printed_text)
+
+        self.assertIn(
+            f'    gcn.heartbeat -> {LOG_ALERT_PATH}\n'
+            f'    offsets of consumer group {GROUP_ID}:\n'
+            f'        gcn.heartbeat partition 0: stored offset 500, latest offset 900\n'
+            f'        gcn.heartbeat partition 1: stored offset none, latest offset 30\n',
+            self.printed_text.getvalue(),
+        )
+        self.admin_client_class_mock.assert_called_once()  # one connection to the broker
+
+    def test_list_with_no_offsets_option_connects_to_no_broker(self) -> None:
+        self.create_mapping_to_log_alert(self.gcn_stream_state, 'gcn.heartbeat')
+
+        call_command('readstreams', 'list', stdout=self.printed_text)
+
+        self.admin_client_class_mock.assert_not_called()
+        self.assertNotIn('offsets', self.printed_text.getvalue())
+
+    def test_stream_class_with_no_kafka_configuration_is_printed_with_the_reason(self) -> None:
+        fake_stream_state = AlertStreamState.objects.create(stream_class_path=FAKE_CLASS_PATH)
+        self.create_mapping_to_log_alert(fake_stream_state, 'fake.topic')
+
+        call_command('readstreams', 'list', '--offsets', stdout=self.printed_text)
+
+        self.assertRegex(
+            self.printed_text.getvalue(),
+            r'    offsets: not read\. .*FakeAlertStream does not supply a Kafka configuration',
+        )
+        self.admin_client_class_mock.assert_not_called()  # the GCN stream has no mapping in this test
+
+    def test_topic_that_the_broker_does_not_have_is_printed_with_the_reason_and_the_next_topic_is_asked(self) -> None:
+        self.create_mapping_to_log_alert(self.gcn_stream_state, 'gcn.heartbeet')
+        self.create_mapping_to_log_alert(self.gcn_stream_state, 'gcn.heartbeat')
+        make_admin_client_answer(
+            self.admin_client_mock, 'gcn.heartbeat', stored_offsets={0: 500}, offsets_of_position={0: 900}
+        )
+        # GCN and Hopskotch answer with this error for a topic that does not exist.
+        self.admin_client_mock.list_topics.return_value.topics['gcn.heartbeet'] = Mock(
+            error=KafkaError(KafkaError.TOPIC_AUTHORIZATION_FAILED, 'Broker: Topic authorization failed'),
+            partitions={},
+        )
+
+        call_command('readstreams', 'list', '--offsets', stdout=self.printed_text)
+
+        self.assertIn(
+            "        gcn.heartbeet: not read. The broker gives no partitions for topic 'gcn.heartbeet'",
+            self.printed_text.getvalue(),
+        )
+        self.assertIn(
+            '        gcn.heartbeat partition 0: stored offset 500, latest offset 900\n', self.printed_text.getvalue()
+        )
+
+    def test_broker_that_does_not_answer_is_asked_for_one_topic_only(self) -> None:
+        self.create_mapping_to_log_alert(self.gcn_stream_state, 'gcn.heartbeat')
+        self.create_mapping_to_log_alert(self.gcn_stream_state, 'gcn.circulars')
+        self.admin_client_mock.list_topics.side_effect = KafkaException(
+            KafkaError(KafkaError._TRANSPORT, 'Failed to get metadata: Local: Broker transport failure')
+        )
+
+        call_command('readstreams', 'list', '--offsets', stdout=self.printed_text)
+
+        self.assertIn('        gcn.heartbeat: not read. ', self.printed_text.getvalue())
+        self.assertIn('Failed to get metadata: Local: Broker transport failure', self.printed_text.getvalue())
+        self.admin_client_mock.list_topics.assert_called_once()

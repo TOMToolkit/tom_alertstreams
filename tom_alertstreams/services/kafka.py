@@ -79,7 +79,10 @@ def write_available_topics_of_stream(stream_class_path: str, max_age: datetime.t
 
 
 def get_kafka_consumer_configuration_of_stream(stream_class_path: str) -> dict[str, Any]:
-    """Return the confluent-kafka configuration properties of a stream whose stored offsets can be changed now.
+    """Return the confluent-kafka configuration properties of a stream.
+
+    The offsets that the broker stores for the stream's consumer group can be read with them at
+    any time. To change the offsets, use ``get_kafka_consumer_configuration_for_offset_change()``.
 
     Args:
         stream_class_path: The STREAM_CLASS_PATH of an ALERT_STREAMS entry.
@@ -89,13 +92,39 @@ def get_kafka_consumer_configuration_of_stream(stream_class_path: str) -> dict[s
 
     Raises:
         ValueError: If ALERT_STREAMS has no such entry, or if the configuration has no ``group.id``.
-        RuntimeError: If the status of the stream is ``listening`` or ``error``.
         NotImplementedError: If the stream class supplies no Kafka configuration.
     """
-    # 1. The OPTIONS of the stream's ALERT_STREAMS entry. ValueError when there is no such entry.
+    # The OPTIONS of the stream's ALERT_STREAMS entry. ValueError when there is no such entry.
     options_of_stream = get_options_of_stream(stream_class_path)
 
-    # 2. Refuse while a running readstreams has a thread for the stream. A Hopskotch stream that
+    # The configuration of the stream. The stream is created only to ask for it; its listen()
+    # is not called. The base class raises NotImplementedError.
+    alert_stream = import_string(stream_class_path)(topic_handlers={}, **options_of_stream)
+    kafka_consumer_configuration = alert_stream.get_kafka_consumer_configuration()
+
+    if 'group.id' not in kafka_consumer_configuration:
+        raise ValueError(
+            f'The Kafka configuration of {stream_class_path} has no group.id. The stream then connects with a '
+            f'new consumer group ID each time, and the broker stores no offsets that it continues from. '
+            f'Give the stream a group ID in the OPTIONS of its ALERT_STREAMS entry.'
+        )
+    return kafka_consumer_configuration
+
+
+def get_kafka_consumer_configuration_for_offset_change(stream_class_path: str) -> dict[str, Any]:
+    """Return the confluent-kafka configuration properties of a stream whose stored offsets can be changed now.
+
+    Args:
+        stream_class_path: The STREAM_CLASS_PATH of an ALERT_STREAMS entry.
+
+    Returns:
+        What ``get_kafka_consumer_configuration_of_stream()`` returns.
+
+    Raises:
+        RuntimeError: If the status of the stream is ``listening`` or ``error``.
+        ValueError, NotImplementedError: As ``get_kafka_consumer_configuration_of_stream()`` raises them.
+    """
+    # Refuse while a running readstreams has a thread for the stream. A Hopskotch stream that
     # is connected writes its own position over a changed offset, and GCN's broker refuses a
     # change while a stream is connected. A stream with the status "error" is not connected. It
     # is refused too, so that there is one rule: a stream is stopped before its offsets are changed.
@@ -114,18 +143,7 @@ def get_kafka_consumer_configuration_of_stream(stream_class_path: str) -> dict[s
             f'prints the status "stopped", or stop readstreams. Then run the command again.'
         )
 
-    # 3. The configuration of the stream. The stream is created only to ask for it; its listen()
-    # is not called. The base class raises NotImplementedError.
-    alert_stream = import_string(stream_class_path)(topic_handlers={}, **options_of_stream)
-    kafka_consumer_configuration = alert_stream.get_kafka_consumer_configuration()
-
-    if 'group.id' not in kafka_consumer_configuration:
-        raise ValueError(
-            f'The Kafka configuration of {stream_class_path} has no group.id. The stream then connects with a '
-            f'new consumer group ID each time, and the broker stores no offsets that it continues from. '
-            f'Give the stream a group ID in the OPTIONS of its ALERT_STREAMS entry.'
-        )
-    return kafka_consumer_configuration
+    return get_kafka_consumer_configuration_of_stream(stream_class_path)
 
 
 class ConsumerGroupOffsets:

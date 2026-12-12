@@ -30,6 +30,7 @@ from tom_alertstreams.services.alert_stream_threads import (
 from tom_alertstreams.services.configuration_checks import find_configuration_problems
 from tom_alertstreams.services.kafka import (
     ConsumerGroupOffsets,
+    get_kafka_consumer_configuration_for_offset_change,
     get_kafka_consumer_configuration_of_stream,
     write_available_topics,
 )
@@ -49,8 +50,14 @@ class Command(BaseCommand):
         subcommand_parsers.add_parser(
             'check', help='Print the problems in the alert stream configuration, then exit.'
         )
-        subcommand_parsers.add_parser(
+        list_parser = subcommand_parsers.add_parser(
             'list', help='Print the state of each alert stream and its topic-handler mappings, then exit.'
+        )
+        list_parser.add_argument(
+            '--offsets', action='store_true',
+            help='Also print, for each topic of a mapping, the offset that the Kafka broker stores for the '
+                 'consumer group of the stream, and the latest offset of the topic. Each run connects one new '
+                 'client to the broker of each stream. GCN limits how often a new client may connect.',
         )
         subcommand_parsers.add_parser(
             'refresh-topics',
@@ -134,8 +141,13 @@ class Command(BaseCommand):
         if any(configuration_problem.is_serious() for configuration_problem in configuration_problems):
             raise CommandError('The alert stream configuration has errors.')
 
-    def print_alert_stream_states(self) -> None:
-        """Print, for each ALERT_STREAMS entry, what its AlertStreamState record says about the stream."""
+    def print_alert_stream_states(self, with_offsets: bool) -> None:
+        """Print, for each ALERT_STREAMS entry, what its AlertStreamState record says about the stream.
+
+        Args:
+            with_offsets: Whether the broker of each stream is asked for the offsets of the
+                topics in the stream's mappings.
+        """
         stream_class_paths = get_stream_class_paths()
         if not stream_class_paths:
             # The setting is missing or empty, or its entries have another key (tom_alertstreams 1.x
@@ -180,6 +192,9 @@ class Command(BaseCommand):
             for topic_handler_mapping in alert_stream_state.topic_handler_mappings.all():
                 self.stdout.write(f'    {topic_handler_mapping.topic} -> {topic_handler_mapping.handler}')
 
+            if with_offsets:
+                self.print_offsets(alert_stream_state)
+
         # The entries that have no record, and the records that have no entry.
         stream_class_paths_with_no_record = [
             stream_class_path for stream_class_path in stream_class_paths
@@ -198,6 +213,51 @@ class Command(BaseCommand):
             self.stdout.write('\nState records with no ALERT_STREAMS entry (readstreams does not read them):')
             for stream_class_path in stream_class_paths_with_no_entry:
                 self.stdout.write(f'    {stream_class_path}')
+
+    def print_offsets(self, alert_stream_state: AlertStreamState) -> None:
+        """Print the stored offset and the latest offset of each partition of each topic in a stream's mappings.
+
+        The stored offset is the one that the broker stores for the stream's consumer group: the
+        stream continues from it when it next connects. Where offsets cannot be read, the reason
+        is printed.
+        """
+        # Each topic once, in the order of the mappings. A stream with no mapping connects to no broker.
+        topics = list(dict.fromkeys(
+            topic_handler_mapping.topic for topic_handler_mapping in alert_stream_state.topic_handler_mappings.all()
+        ))
+        if not topics:
+            return
+
+        # One ConsumerGroupOffsets, so one connection to the broker, reads the offsets of every topic.
+        try:
+            consumer_group_offsets = ConsumerGroupOffsets(
+                get_kafka_consumer_configuration_of_stream(alert_stream_state.stream_class_path)
+            )
+        except (ValueError, NotImplementedError) as error:
+            # The stream has no group ID, or its class supplies no Kafka configuration.
+            self.stdout.write(f'    offsets: not read. {error}')
+            return
+
+        self.stdout.write(f'    offsets of consumer group {consumer_group_offsets.group_id}:')
+        for topic in topics:
+            try:
+                stored_offsets, latest_offsets = consumer_group_offsets.get_stored_and_new_offsets(topic, 'latest')
+            except ValueError as error:
+                # The broker has no topic with this name (the topic of a mapping can be a pattern).
+                self.stdout.write(f'        {topic}: not read. {error}')
+                continue
+            except KafkaException as error:
+                # The broker did not answer or did not accept the credentials: the other topics are not asked.
+                self.stdout.write(f'        {topic}: not read. {error}')
+                return
+
+            for stored_offset, latest_offset in zip(stored_offsets, latest_offsets):
+                # An offset below 0 is confluent-kafka's value for a partition with no stored offset.
+                stored_offset_text = stored_offset.offset if stored_offset.offset >= 0 else 'none'
+                self.stdout.write(
+                    f'        {topic} partition {latest_offset.partition}: stored offset {stored_offset_text}, '
+                    f'latest offset {latest_offset.offset}'
+                )
 
     def refresh_topics(self) -> None:
         """Ask every broker for its topics, and print how many topics the record of each stream then has."""
@@ -228,7 +288,9 @@ class Command(BaseCommand):
                 or not changed; the message says why.
         """
         # One ConsumerGroupOffsets, so one connection to the broker, reads the offsets and changes them.
-        consumer_group_offsets = ConsumerGroupOffsets(get_kafka_consumer_configuration_of_stream(stream_class_path))
+        consumer_group_offsets = ConsumerGroupOffsets(
+            get_kafka_consumer_configuration_for_offset_change(stream_class_path)
+        )
         stored_offsets, new_offsets = consumer_group_offsets.get_stored_and_new_offsets(topic, position)
 
         # Print the stored and the new offset of each partition of the topic.
@@ -292,7 +354,9 @@ class Command(BaseCommand):
             self.print_configuration_problems()
             return
         if options['subcommand'] == 'list':
-            self.print_alert_stream_states()
+            if options['offsets']:
+                self.print_configuration_problems()  # --offsets creates each stream from its ALERT_STREAMS entry
+            self.print_alert_stream_states(with_offsets=options['offsets'])
             return
         if options['subcommand'] == 'refresh-topics':
             self.print_configuration_problems()  # refresh-topics creates each stream from its ALERT_STREAMS entry
