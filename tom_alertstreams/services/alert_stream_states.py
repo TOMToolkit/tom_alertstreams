@@ -8,7 +8,7 @@ from django.conf import settings
 from django.db import transaction
 from django.utils.module_loading import import_string
 
-from tom_alertstreams.alert_handler_registry import get_alert_handler_path
+from tom_alertstreams.alert_handler_registry import get_alert_handler_path, registered_alert_handlers
 from tom_alertstreams.alert_handlers import log_alert
 from tom_alertstreams.models import AlertStreamState, TopicHandlerMapping
 
@@ -76,6 +76,22 @@ def create_missing_alert_stream_states() -> None:
         )
 
 
+def get_alert_stream_state(stream_class_path: str) -> AlertStreamState:
+    """Return the AlertStreamState record with the given stream_class_path.
+
+    Raises:
+        ValueError: If no record has it.
+    """
+    try:
+        return AlertStreamState.objects.get(stream_class_path=stream_class_path)
+    except AlertStreamState.DoesNotExist:
+        raise ValueError(
+            f'No AlertStreamState record has the stream class path {stream_class_path!r}. "readstreams list" prints '
+            f'the stream class path of each record. readstreams creates the record of an ALERT_STREAMS entry when '
+            f'it starts.'
+        ) from None
+
+
 def set_stream_active(stream_class_path: str, active: bool) -> None:
     """Set whether readstreams listens to the stream of one AlertStreamState record.
 
@@ -84,12 +100,52 @@ def set_stream_active(stream_class_path: str, active: bool) -> None:
     Raises:
         ValueError: If no record has the given stream_class_path.
     """
-    number_of_changed_records = AlertStreamState.objects.filter(stream_class_path=stream_class_path).update(
-        active=active
-    )
-    if number_of_changed_records == 0:
+    alert_stream_state = get_alert_stream_state(stream_class_path)
+    alert_stream_state.active = active
+    # update_fields: a readstreams that is running writes the other fields of the record every few seconds.
+    alert_stream_state.save(update_fields=['active'])
+
+
+def add_topic_handler_mapping(stream_class_path: str, topic: str, handler_path: str) -> bool:
+    """Give the stream of one AlertStreamState record a mapping of a topic to a registered alert handler.
+
+    A readstreams that is running applies the change within a few seconds.
+
+    Returns:
+        True when the mapping was created, False when the stream already had it.
+
+    Raises:
+        ValueError: If no record has the given stream_class_path, or the handler is not registered.
+    """
+    alert_stream_state = get_alert_stream_state(stream_class_path)
+    if handler_path not in registered_alert_handlers:
         raise ValueError(
-            f'No AlertStreamState record has the stream class path {stream_class_path!r}. "readstreams list" prints '
-            f'the stream class path of each record. readstreams creates the record of an ALERT_STREAMS entry when '
-            f'it starts.'
+            f'{handler_path!r} is not a registered alert handler. The registered alert handlers: '
+            f'{", ".join(sorted(registered_alert_handlers))}.'
         )
+
+    _, was_created = TopicHandlerMapping.objects.get_or_create(
+        stream_state=alert_stream_state, topic=topic, handler=handler_path
+    )
+    return was_created
+
+
+def delete_topic_handler_mappings(stream_class_path: str, topic: str, handler_path: str | None = None) -> int:
+    """Delete mappings of one topic from the stream of one AlertStreamState record.
+
+    With ``handler_path``, only the mapping of the topic to that handler is deleted. Without it,
+    every mapping of the topic is deleted. A readstreams that is running applies the change
+    within a few seconds; a stream that has no mapping left does not listen.
+
+    Returns:
+        The number of mappings deleted.
+
+    Raises:
+        ValueError: If no record has the given stream_class_path.
+    """
+    topic_handler_mappings = get_alert_stream_state(stream_class_path).topic_handler_mappings.filter(topic=topic)
+    if handler_path is not None:
+        topic_handler_mappings = topic_handler_mappings.filter(handler=handler_path)
+
+    number_of_deleted_mappings, _ = topic_handler_mappings.delete()
+    return number_of_deleted_mappings

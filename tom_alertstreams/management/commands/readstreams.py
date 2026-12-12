@@ -10,9 +10,13 @@ from django.core.management.base import BaseCommand, CommandError, CommandParser
 from django.db import close_old_connections
 from django.utils import timezone
 
+from tom_alertstreams.alert_handler_registry import get_alert_handler_path
+from tom_alertstreams.alert_handlers import log_alert
 from tom_alertstreams.models import AlertStreamState
 from tom_alertstreams.services.alert_stream_states import (
+    add_topic_handler_mapping,
     create_missing_alert_stream_states,
+    delete_topic_handler_mappings,
     get_stream_class_paths,
     set_stream_active,
 )
@@ -86,6 +90,32 @@ class Command(BaseCommand):
         )
         set_inactive_parser.add_argument(
             'stream_class_path', help='The STREAM_CLASS_PATH of the stream, as "readstreams list" prints it.'
+        )
+        add_mapping_parser = subcommand_parsers.add_parser(
+            'add-mapping',
+            help='Give one alert stream a topic-handler mapping, then exit. A readstreams that is running '
+                 'applies the change within a few seconds.',
+        )
+        add_mapping_parser.add_argument(
+            'stream_class_path', help='The STREAM_CLASS_PATH of the stream, as "readstreams list" prints it.'
+        )
+        add_mapping_parser.add_argument('topic', help='The topic of the mapping.')
+        add_mapping_parser.add_argument(
+            'handler', nargs='?', default=get_alert_handler_path(log_alert),
+            help='The dotted path of a registered alert handler. Default: %(default)s.',
+        )
+        delete_mapping_parser = subcommand_parsers.add_parser(
+            'delete-mapping',
+            help='Delete the topic-handler mappings of one topic from one alert stream, then exit. A readstreams '
+                 'that is running applies the change within a few seconds.',
+        )
+        delete_mapping_parser.add_argument(
+            'stream_class_path', help='The STREAM_CLASS_PATH of the stream, as "readstreams list" prints it.'
+        )
+        delete_mapping_parser.add_argument('topic', help='The topic whose mappings are deleted.')
+        delete_mapping_parser.add_argument(
+            'handler', nargs='?',
+            help='Delete only the mapping of the topic to this handler. Default: every mapping of the topic.',
         )
 
     def print_configuration_problems(self) -> None:
@@ -231,6 +261,31 @@ class Command(BaseCommand):
         consumer_group_offsets.set_offsets(new_offsets)
         self.stdout.write('The broker has stored the new offsets. The stream starts from them when it next connects.')
 
+    def add_mapping(self, stream_class_path: str, topic: str, handler_path: str) -> None:
+        """Give one stream a topic-handler mapping, and print whether the stream already had it.
+
+        Raises:
+            ValueError: If the mapping is refused; the message says why.
+        """
+        if add_topic_handler_mapping(stream_class_path, topic, handler_path):
+            self.stdout.write(
+                f'{stream_class_path} has the new mapping {topic} -> {handler_path}. A running readstreams '
+                f'applies the change within a few seconds.'
+            )
+        else:
+            self.stdout.write(f'{stream_class_path} already has the mapping {topic} -> {handler_path}.')
+
+    def delete_mapping(self, stream_class_path: str, topic: str, handler_path: str | None) -> None:
+        """Delete mappings of one topic from one stream, and print how many were deleted.
+
+        Raises:
+            ValueError: If no AlertStreamState record has the stream class path.
+        """
+        number_of_deleted_mappings = delete_topic_handler_mappings(stream_class_path, topic, handler_path)
+        self.stdout.write(f'Mappings of topic {topic} deleted from {stream_class_path}: {number_of_deleted_mappings}.')
+        if number_of_deleted_mappings > 0:
+            self.stdout.write('A running readstreams applies the change within a few seconds.')
+
     def handle(self, *args, **options):
         # 1. Check for and execute sub-commands...
         if options['subcommand'] == 'check':
@@ -265,6 +320,18 @@ class Command(BaseCommand):
                 f'{options["stream_class_path"]} is set {"active" if active else "inactive"}. A running readstreams '
                 f'applies the change within a few seconds; "readstreams list" prints the new status.'
             )
+            return
+        if options['subcommand'] == 'add-mapping':
+            try:
+                self.add_mapping(options['stream_class_path'], options['topic'], options['handler'])
+            except ValueError as error:  # no record has that stream class path, or the handler is not registered
+                raise CommandError(str(error)) from error
+            return
+        if options['subcommand'] == 'delete-mapping':
+            try:
+                self.delete_mapping(options['stream_class_path'], options['topic'], options['handler'])
+            except ValueError as error:  # no record has that stream class path
+                raise CommandError(str(error)) from error
             return
 
         # 2. No sub-command: listen to the streams until Ctrl-C or SIGTERM.
